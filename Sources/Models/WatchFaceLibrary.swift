@@ -56,13 +56,39 @@ final class WatchFaceLibrary: ObservableObject {
             )
         }
 
-        let sanitized = sanitizeFileName(suggestedFileName)
+        var finalData = data
+        var finalName = suggestedFileName
+        let lowerExt = (suggestedFileName as NSString).pathExtension.lowercased()
+        if lowerExt != "rpk",
+           ZipExtractor.isZipData(data),
+           let extracted = ZipExtractor.extractWatchFaceBinary(from: data) {
+            finalData = extracted.data
+            let baseName = (suggestedFileName as NSString).deletingPathExtension
+            let cleanBase = baseName.isEmpty ? (extracted.innerName as NSString).deletingPathExtension : baseName
+            finalName = "\(cleanBase).bin"
+        }
+
+        let sanitized = sanitizeFileName(finalName)
         let targetURL = uniqueDestinationURL(for: sanitized)
-        try data.write(to: targetURL, options: [.atomic])
+        try finalData.write(to: targetURL, options: [.atomic])
         let file = try WatchFaceFile.load(from: targetURL)
         reload()
         selectedFile = file
         return file
+    }
+
+    func resolveWatchFaceBinary(for file: WatchFaceFile) -> WatchFaceFile {
+        guard file.fileURL?.pathExtension.lowercased() != "rpk",
+              ZipExtractor.isZipData(file.data),
+              let extracted = ZipExtractor.extractWatchFaceBinary(from: file.data) else {
+            return file
+        }
+        return WatchFaceFile.make(
+            fileName: extracted.innerName,
+            fileURL: file.fileURL,
+            data: extracted.data,
+            addedAt: file.addedAt
+        )
     }
 
     @discardableResult

@@ -286,6 +286,19 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             return
         }
 
+        var targetFile = file
+        if file.fileURL?.pathExtension.lowercased() != "rpk",
+           ZipExtractor.isZipData(file.data),
+           let extracted = ZipExtractor.extractWatchFaceBinary(from: file.data) {
+            targetFile = WatchFaceFile.make(
+                fileName: extracted.innerName,
+                fileURL: file.fileURL,
+                data: extracted.data,
+                addedAt: file.addedAt
+            )
+            log("ZIP에서 워치페이스 바이너리 자동 추출: \(extracted.innerName) (\(extracted.data.count)B)")
+        }
+
         isBusy = true
         isUploadingCanceled = false
         uploadProgress = 0
@@ -302,12 +315,12 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             let dataChar = massWriteCharacteristic ?? cmdChar
 
             connectionState = .uploading
-            log("워치페이스 준비 패킷 전송: \(file.fileName) (\(file.sizeBytes)B, MD5=\(file.md5Hex), CRC32=\(file.crc32Hex))")
+            log("워치페이스 준비 패킷 전송: \(targetFile.fileName) (\(targetFile.sizeBytes)B, MD5=\(targetFile.md5Hex), CRC32=\(targetFile.crc32Hex))")
 
             let prepareWF = WearPacketBuilder.buildWatchFacePrepareRequest(
-                fileId: file.md5Hex,
-                size: file.sizeBytes,
-                md5: file.md5Bytes
+                fileId: targetFile.md5Hex,
+                size: targetFile.sizeBytes,
+                md5: targetFile.md5Bytes
             )
             try await writeFramedPacket(prepareWF, to: cmdChar, on: peripheral)
             if let wfResp = try? await waitForResponse(timeoutSeconds: 5) {
@@ -316,9 +329,9 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
             let massPrepare = WearPacketBuilder.buildMassPrepareRequest(
                 dataType: 16,
-                dataId: file.md5Bytes,
-                totalSize: file.sizeBytes,
-                crc32: file.crc32
+                dataId: targetFile.md5Bytes,
+                totalSize: targetFile.sizeBytes,
+                crc32: targetFile.crc32
             )
             try await writeFramedPacket(massPrepare, to: cmdChar, on: peripheral)
             if let massResp = try? await waitForResponse(timeoutSeconds: 5) {
@@ -331,7 +344,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
                 : .withResponse
             let maxWrite = max(20, peripheral.maximumWriteValueLength(for: writeType))
             let chunkPayloadSize = max(16, min(240, maxWrite - 24))
-            let totalSegments = UInt32((file.sizeBytes + chunkPayloadSize - 1) / chunkPayloadSize)
+            let totalSegments = UInt32((targetFile.sizeBytes + chunkPayloadSize - 1) / chunkPayloadSize)
 
             log("데이터 전송 시작: 총 \(totalSegments) 세그먼트 (MTU 쓰기 한도: \(maxWrite)B, 청크: \(chunkPayloadSize)B)")
 
@@ -342,8 +355,8 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
                     return
                 }
                 let start = segIndex * chunkPayloadSize
-                let end = min(start + chunkPayloadSize, file.sizeBytes)
-                let slice = file.data.subdata(in: start..<end)
+                let end = min(start + chunkPayloadSize, targetFile.sizeBytes)
+                let slice = targetFile.data.subdata(in: start..<end)
 
                 let packet = WearPacketBuilder.buildMassDataChunk(
                     segmentIndex: UInt32(segIndex),
