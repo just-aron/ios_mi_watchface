@@ -50,6 +50,7 @@ struct LiquidGlassBackground: View {
 struct LiquidGlassCardModifier: ViewModifier {
     var cornerRadius: CGFloat = 24
     var padding: CGFloat = 16
+    var alignment: Alignment = .leading
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
@@ -59,7 +60,7 @@ struct LiquidGlassCardModifier: ViewModifier {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             padded
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: alignment)
                 .glassEffect(.regular, in: shape)
         } else {
             fallbackCard(padded, shape: shape)
@@ -71,7 +72,7 @@ struct LiquidGlassCardModifier: ViewModifier {
 
     private func fallbackCard(_ content: some View, shape: RoundedRectangle) -> some View {
         content
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: alignment)
             .background(.ultraThinMaterial, in: shape)
             .overlay(
                 shape.strokeBorder(
@@ -152,8 +153,12 @@ struct GlassStatusPill: View {
 }
 
 extension View {
-    func liquidGlassCard(cornerRadius: CGFloat = 24, padding: CGFloat = 16) -> some View {
-        modifier(LiquidGlassCardModifier(cornerRadius: cornerRadius, padding: padding))
+    func liquidGlassCard(
+        cornerRadius: CGFloat = 24,
+        padding: CGFloat = 16,
+        alignment: Alignment = .leading
+    ) -> some View {
+        modifier(LiquidGlassCardModifier(cornerRadius: cornerRadius, padding: padding, alignment: alignment))
     }
 
     func liquidGlassButton(prominent: Bool = false) -> some View {

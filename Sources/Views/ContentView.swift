@@ -114,12 +114,15 @@ private struct WatchUploadView: View {
 
                 Spacer()
 
-                if ble.connectedDeviceName != nil {
-                    Button("연결 해제", role: .destructive) {
+                if ble.hasActiveConnection {
+                    Button(role: .destructive) {
                         ble.disconnect()
+                    } label: {
+                        Label("연결 해제", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
                     }
-                    .font(.caption.weight(.semibold))
-                    .liquidGlassButton(prominent: false)
+                    .tint(.red)
+                    .liquidGlassButton(prominent: true)
                 }
             }
         }
@@ -237,11 +240,20 @@ private struct WatchUploadView: View {
                                 .foregroundColor(.secondary)
                         }
                         Spacer()
-                        Button("연결") {
-                            ble.connect(to: device)
+                        if device.id == ble.connectedDeviceID {
+                            Button("연결 해제", role: .destructive) {
+                                ble.disconnect()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .tint(.red)
+                            .liquidGlassButton(prominent: true)
+                        } else {
+                            Button("연결") {
+                                ble.connect(to: device)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .liquidGlassButton(prominent: false)
                         }
-                        .font(.caption.weight(.semibold))
-                        .liquidGlassButton(prominent: false)
                     }
                     .padding(10)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))

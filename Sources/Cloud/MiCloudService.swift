@@ -141,37 +141,48 @@ private enum MiCloudRC4 {
         return Data(digest).base64EncodedString()
     }
 
+    /// Stateful RC4 stream with 1024-byte keystream drop (matches Java Cipher.getInstance("RC4") in MiCloud.cloud).
+    final class Stream {
+        private var s: [UInt8]
+        private var i: Int = 0
+        private var j: Int = 0
+
+        init(key: Data) {
+            let keyBytes = [UInt8](key)
+            var state = [UInt8](0...255)
+            if !keyBytes.isEmpty {
+                var jj = 0
+                for ii in 0..<256 {
+                    jj = (jj + Int(state[ii]) + Int(keyBytes[ii % keyBytes.count])) & 0xFF
+                    state.swapAt(ii, jj)
+                }
+            }
+            self.s = state
+            // Drop first 1024 bytes of keystream once
+            for _ in 0..<1024 {
+                self.i = (self.i + 1) & 0xFF
+                self.j = (self.j + Int(self.s[self.i])) & 0xFF
+                self.s.swapAt(self.i, self.j)
+            }
+        }
+
+        func process(_ input: Data) -> Data {
+            let inputBytes = [UInt8](input)
+            var output = [UInt8](repeating: 0, count: inputBytes.count)
+            for idx in 0..<inputBytes.count {
+                i = (i + 1) & 0xFF
+                j = (j + Int(s[i])) & 0xFF
+                s.swapAt(i, j)
+                let k = s[(Int(s[i]) + Int(s[j])) & 0xFF]
+                output[idx] = inputBytes[idx] ^ k
+            }
+            return Data(output)
+        }
+    }
+
     /// Standard RC4 with 1024-byte keystream drop (MiCloud ENCRYPT-RC4).
     static func rc4Drop1024(key: Data, input: Data) -> Data {
-        let keyBytes = [UInt8](key)
-        guard !keyBytes.isEmpty else { return input }
-
-        var s = [UInt8](0...255)
-        var j = 0
-        for i in 0..<256 {
-            j = (j + Int(s[i]) + Int(keyBytes[i % keyBytes.count])) & 0xFF
-            s.swapAt(i, j)
-        }
-
-        var i = 0
-        j = 0
-        // Drop first 1024 bytes of keystream
-        for _ in 0..<1024 {
-            i = (i + 1) & 0xFF
-            j = (j + Int(s[i])) & 0xFF
-            s.swapAt(i, j)
-        }
-
-        var output = [UInt8](repeating: 0, count: input.count)
-        let inputBytes = [UInt8](input)
-        for idx in 0..<inputBytes.count {
-            i = (i + 1) & 0xFF
-            j = (j + Int(s[i])) & 0xFF
-            s.swapAt(i, j)
-            let k = s[(Int(s[i]) + Int(s[j])) & 0xFF]
-            output[idx] = inputBytes[idx] ^ k
-        }
-        return Data(output)
+        Stream(key: key).process(input)
     }
 
     static func formEncodeValue(_ value: String) -> String {
@@ -374,7 +385,7 @@ final class MiCloudService: ObservableObject {
             return
         }
 
-        let plainDataJSON = "{}"
+        let plainDataJSON = "{\"page_size\":50,\"status\":1}"
         let rc4HashPlain = MiCloudRC4.generateSignature(
             method: "POST",
             path: sourceListPath,
@@ -382,8 +393,9 @@ final class MiCloudService: ObservableObject {
             signedNonce: sNonce
         )
 
-        let encryptedData = MiCloudRC4.rc4Drop1024(key: rc4Key, input: Data(plainDataJSON.utf8)).base64EncodedString()
-        let encryptedRc4Hash = MiCloudRC4.rc4Drop1024(key: rc4Key, input: Data(rc4HashPlain.utf8)).base64EncodedString()
+        let cipher = MiCloudRC4.Stream(key: rc4Key)
+        let encryptedData = cipher.process(Data(plainDataJSON.utf8)).base64EncodedString()
+        let encryptedRc4Hash = cipher.process(Data(rc4HashPlain.utf8)).base64EncodedString()
 
         let signature = MiCloudRC4.generateSignature(
             method: "POST",

@@ -28,17 +28,27 @@ enum BLEConnectionState: String {
 @MainActor
 final class XiaomiBLEManager: NSObject, ObservableObject {
     // Known Xiaomi Mi Wear / HyperOS BLE UUIDs
-    static let serviceFE95 = CBUUID(string: "0000FE95-0000-1000-8000-00805F9B34FB")
-    static let charNotify = CBUUID(string: "00000051-0000-1000-8000-00805F9B34FB")
-    static let charWrite = CBUUID(string: "00000052-0000-1000-8000-00805F9B34FB")
-    static let charMassWrite = CBUUID(string: "00000053-0000-1000-8000-00805F9B34FB")
+    // Redmi Watch 6 (BLE V2): S=FE95, 0050 [R], 005E [WnR,N], 005F [WnR,N]
+    // Older Mi Band 8 (BLE V1): 0051 [N], 0052 [W], 0053 [W]
+    static let serviceFE95 = CBUUID(string: "FE95")
+    static let charV2Info = CBUUID(string: "0050")
+    static let charV2Notify = CBUUID(string: "005E")
+    static let charV2Write = CBUUID(string: "005F")
+    static let charNotify = CBUUID(string: "0051")
+    static let charWrite = CBUUID(string: "0052")
+    static let charMassWrite = CBUUID(string: "0053")
 
     @Published var bluetoothStateText: String = "초기화 중"
     @Published var connectionState: BLEConnectionState = .idle
     @Published var isScanning: Bool = false
     @Published var discoveredDevices: [DiscoveredBLEDevice] = []
     @Published var connectedDeviceName: String?
+    @Published var connectedDeviceID: UUID?
     @Published var discoveredGATT: [String] = []
+
+    var hasActiveConnection: Bool {
+        activePeripheral != nil || connectedDeviceName != nil
+    }
     @Published var uploadProgress: Double = 0
     @Published var isAuthenticated: Bool = false
     @Published var isBusy: Bool = false
@@ -48,6 +58,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     private var activePeripheral: CBPeripheral?
     private var notifyCharacteristic: CBCharacteristic?
     private var writeCharacteristic: CBCharacteristic?
+    private var altWriteCharacteristic: CBCharacteristic?
     private var massWriteCharacteristic: CBCharacteristic?
     private var pendingServicesCount: Int = 0
 
@@ -130,9 +141,20 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("블루투스가 켜져 있지 않습니다: \(bluetoothStateText)")
             return
         }
-        let connected = centralManager.retrieveConnectedPeripherals(withServices: [Self.serviceFE95])
-        log("시스템 연결 FE95 기기 수: \(connected.count)")
-        for peripheral in connected {
+        let serviceUUIDs = [
+            Self.serviceFE95,
+            CBUUID(string: "180A"),
+            CBUUID(string: "180F")
+        ]
+        let connected = centralManager.retrieveConnectedPeripherals(withServices: serviceUUIDs)
+        var seen = Set<UUID>()
+        var unique: [CBPeripheral] = []
+        for p in connected where !seen.contains(p.identifier) {
+            seen.insert(p.identifier)
+            unique.append(p)
+        }
+        log("시스템 연결 기기 수: \(unique.count)")
+        for peripheral in unique {
             upsertDevice(
                 peripheral: peripheral,
                 rssi: 0,
@@ -153,6 +175,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         sessionKeys = nil
         activePeripheral = device.peripheral
         activePeripheral?.delegate = self
+        connectedDeviceID = device.id
         connectedDeviceName = device.name
         connectionState = .connecting
         log("연결 시도: \(device.name) (\(device.id.uuidString.prefix(8)))")
@@ -163,12 +186,15 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         isUploadingCanceled = true
         cancelPendingResponse(with: CancellationError())
         if let peripheral = activePeripheral {
+            log("사용자 요청으로 연결 해제")
             centralManager.cancelPeripheralConnection(peripheral)
         }
         activePeripheral = nil
         notifyCharacteristic = nil
         writeCharacteristic = nil
+        altWriteCharacteristic = nil
         massWriteCharacteristic = nil
+        connectedDeviceID = nil
         connectedDeviceName = nil
         isAuthenticated = false
         sessionKeys = nil
@@ -184,23 +210,38 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         guard let peripheral = activePeripheral, peripheral.state == .connected else {
             throw NSError(domain: "BLE", code: -1, userInfo: [NSLocalizedDescriptionKey: "먼저 워치에 연결하세요."])
         }
-        guard let writeChar = writeCharacteristic else {
-            throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(0052)을 찾지 못했습니다. GATT 로그를 확인하세요."])
+        guard let initialWriteChar = writeCharacteristic ?? altWriteCharacteristic else {
+            throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F/005E/0052)을 찾지 못했습니다. GATT 로그를 확인하세요."])
         }
         guard let authKey = XiaomiCrypto.parseHex(authKeyHex), authKey.count == 16 else {
             throw XiaomiCryptoError.invalidKeyLength
         }
 
         connectionState = .authenticating
-        log("인증 핸드셰이크 시작 (AuthKey 16B 확인)")
+        log("인증 핸드셰이크 시작 (AuthKey 16B 확인, Write=\(initialWriteChar.uuid.uuidString))")
 
         let phoneNonce = XiaomiCrypto.randomBytes(count: 16)
         let getNoncePacket = WearPacketBuilder.buildGetNonceRequest(phoneNonce: phoneNonce)
-        log("TX getNonce (\(getNoncePacket.count)B): \(XiaomiCrypto.hexString(getNoncePacket))")
+        log("TX getNonce [\(initialWriteChar.uuid.uuidString)] (\(getNoncePacket.count)B): \(XiaomiCrypto.hexString(getNoncePacket))")
 
-        try await writeFramedPacket(getNoncePacket, to: writeChar, on: peripheral)
+        var activeWriteChar = initialWriteChar
+        try await writeFramedPacket(getNoncePacket, to: activeWriteChar, on: peripheral)
 
-        let watchNonceResponse = try await waitForResponse(timeoutSeconds: 8)
+        let watchNonceResponse: Data
+        do {
+            watchNonceResponse = try await waitForResponse(timeoutSeconds: 6)
+        } catch {
+            if let altChar = altWriteCharacteristic, altChar.uuid != activeWriteChar.uuid {
+                log("\(activeWriteChar.uuid.uuidString) 응답 없음 — 대체 채널(\(altChar.uuid.uuidString))로 재시도")
+                activeWriteChar = altChar
+                log("TX getNonce [\(activeWriteChar.uuid.uuidString)] (\(getNoncePacket.count)B): \(XiaomiCrypto.hexString(getNoncePacket))")
+                try await writeFramedPacket(getNoncePacket, to: activeWriteChar, on: peripheral)
+                watchNonceResponse = try await waitForResponse(timeoutSeconds: 6)
+                writeCharacteristic = activeWriteChar
+            } else {
+                throw error
+            }
+        }
         log("RX nonce 응답 (\(watchNonceResponse.count)B): \(XiaomiCrypto.hexString(watchNonceResponse))")
 
         guard let watchNonce = ProtobufReader.findBytes(in: watchNonceResponse, expectedLength: 16) else {
@@ -223,9 +264,9 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         noncePair.append(watchNonce)
         let confirmHMAC = XiaomiCrypto.hmacSHA256(key: keys.encryptionKey, data: noncePair)
         let confirmPacket = WearPacketBuilder.buildAuthConfirmRequest(hmac: confirmHMAC)
-        log("TX authConfirm (\(confirmPacket.count)B): \(XiaomiCrypto.hexString(confirmPacket))")
+        log("TX authConfirm [\(activeWriteChar.uuid.uuidString)] (\(confirmPacket.count)B): \(XiaomiCrypto.hexString(confirmPacket))")
 
-        try await writeFramedPacket(confirmPacket, to: writeChar, on: peripheral)
+        try await writeFramedPacket(confirmPacket, to: activeWriteChar, on: peripheral)
 
         if let confirmResponse = try? await waitForResponse(timeoutSeconds: 6) {
             log("RX authConfirm 응답 (\(confirmResponse.count)B): \(XiaomiCrypto.hexString(confirmResponse))")
@@ -479,8 +520,13 @@ extension XiaomiBLEManager: CBCentralManagerDelegate {
     ) {
         Task { @MainActor in
             connectionState = .error
+            connectedDeviceID = nil
             connectedDeviceName = nil
-            log("연결 실패: \(error?.localizedDescription ?? "알 수 없는 오류")")
+            if let cbError = error as? CBError, cbError.code == .peerRemovedPairingInformation {
+                log("연결 실패: iOS에 이전 페어링 키가 남아 있습니다. [설정 → Bluetooth → 기기 (i) → 이 기기 지우기] 후 다시 시도하세요.")
+            } else {
+                log("연결 실패: \(error?.localizedDescription ?? "알 수 없는 오류")")
+            }
         }
     }
 
@@ -492,6 +538,7 @@ extension XiaomiBLEManager: CBCentralManagerDelegate {
         Task { @MainActor in
             isAuthenticated = false
             sessionKeys = nil
+            connectedDeviceID = nil
             connectedDeviceName = nil
             connectionState = .idle
             cancelPendingResponse(
@@ -536,9 +583,25 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             } else if let chars = service.characteristics {
                 for ch in chars {
                     let props = describeProperties(ch.properties)
-                    discoveredGATT.append("  C: \(ch.uuid.uuidString) [\(props)]")
+                    discoveredGATT.append("  [\(service.uuid.uuidString)] C: \(ch.uuid.uuidString) [\(props)]")
 
-                    if ch.uuid == Self.charNotify {
+                    if ch.uuid == Self.charV2Info {
+                        peripheral.readValue(for: ch)
+                        log("FE95 정보 특성 읽기 요청: \(ch.uuid.uuidString)")
+                    } else if ch.uuid == Self.charV2Notify {
+                        notifyCharacteristic = ch
+                        altWriteCharacteristic = ch
+                        if writeCharacteristic == nil {
+                            writeCharacteristic = ch
+                        }
+                        peripheral.setNotifyValue(true, for: ch)
+                        log("FE95 V2 알림/대체쓰기 등록: \(ch.uuid.uuidString)")
+                    } else if ch.uuid == Self.charV2Write {
+                        writeCharacteristic = ch
+                        massWriteCharacteristic = ch
+                        peripheral.setNotifyValue(true, for: ch)
+                        log("FE95 V2 쓰기/대용량/알림 등록: \(ch.uuid.uuidString)")
+                    } else if ch.uuid == Self.charNotify {
                         notifyCharacteristic = ch
                         peripheral.setNotifyValue(true, for: ch)
                         log("알림(Notify) 구독: \(ch.uuid.uuidString)")
@@ -561,9 +624,9 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             pendingServicesCount = max(0, pendingServicesCount - 1)
             if pendingServicesCount == 0 {
                 connectionState = .connected
-                let wState = writeCharacteristic != nil ? "OK" : "없음"
-                let nState = notifyCharacteristic != nil ? "OK" : "없음"
-                log("GATT 탐색 완료 (0051 Notify: \(nState), 0052 Write: \(wState))")
+                let nState = notifyCharacteristic?.uuid.uuidString ?? "없음"
+                let wState = writeCharacteristic?.uuid.uuidString ?? "없음"
+                log("GATT 탐색 완료 (Notify: \(nState), Write: \(wState))")
             }
         }
     }
