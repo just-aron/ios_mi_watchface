@@ -47,6 +47,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     @Published var discoveredGATT: [String] = []
     @Published var uploadProgress: Double = 0
     @Published var installCompletedMessage: String?
+    @Published var uploadSuccessCount: Int = 0
     @Published var installedWatchFaces: [InstalledWatchFace] = []
     @Published var isLoadingWatchFaces: Bool = false
     @Published var isAuthenticated: Bool = false
@@ -529,6 +530,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
             uploadProgress = 0
             installCompletedMessage = doneText
+            uploadSuccessCount += 1
             connectionState = .authenticated
 
             Task { @MainActor [weak self] in

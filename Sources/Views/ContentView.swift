@@ -71,6 +71,9 @@ struct ContentView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .onChange(of: ble.uploadSuccessCount) { _ in
+            library.selectedFile = nil
+        }
         .task {
             await miCloud.autoLoginOnLaunch()
         }
