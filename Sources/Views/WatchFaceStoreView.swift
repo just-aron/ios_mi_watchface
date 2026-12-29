@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct WatchFaceStoreView: View {
@@ -342,23 +343,30 @@ struct WatchFaceStoreView: View {
                 } else {
                     ForEach(library.items) { file in
                         let isSelected = library.selectedFile == file
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(file.fileName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Spacer()
-                                if isSelected {
-                                    GlassStatusPill(text: "선택됨", color: .cyan)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                LocalWatchFaceThumbnail(previewURL: file.previewImageURL)
+                                    .frame(width: 64, height: 78)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(file.fileName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(2)
+                                        Spacer(minLength: 4)
+                                        if isSelected {
+                                            GlassStatusPill(text: "선택됨", color: .cyan)
+                                        }
+                                    }
+                                    Text("크기: \(file.formattedSize) · CRC32: \(file.crc32Hex)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Text("MD5: \(file.md5Hex)")
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
                                 }
                             }
-                            Text("크기: \(file.formattedSize) · CRC32: \(file.crc32Hex)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Text("MD5: \(file.md5Hex)")
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
 
                             HStack(spacing: 10) {
                                 Button {
@@ -399,10 +407,22 @@ struct WatchFaceStoreView: View {
         do {
             let downloadURL = try await store.resolveDownloadURL(for: face)
             let (data, response) = try await store.downloadFileData(from: downloadURL)
+            var previewData: Data?
+            if let iconURL = URL(string: face.icon),
+               let (imgData, imgResp) = try? await store.downloadFileData(from: iconURL),
+               let status = (imgResp as? HTTPURLResponse)?.statusCode,
+               (200...299).contains(status),
+               !imgData.isEmpty {
+                previewData = imgData
+            }
             let ext = downloadURL.pathExtension.isEmpty ? "bin" : downloadURL.pathExtension
             let suggestedName = response.suggestedFilename
                 ?? "\(face.displayName).\(ext)"
-            let saved = try library.saveDownloadedData(data, suggestedFileName: suggestedName)
+            let saved = try library.saveDownloadedData(
+                data,
+                suggestedFileName: suggestedName,
+                previewImageData: previewData
+            )
 
             isDownloading = false
             selectedDetailFace = nil
@@ -437,6 +457,33 @@ struct WatchFaceStoreView: View {
                         toastMessage = nil
                     }
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Local Library WatchFace Thumbnail
+
+struct LocalWatchFaceThumbnail: View {
+    let previewURL: URL?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        Group {
+            if let previewURL,
+               let uiImage = UIImage(contentsOfFile: previewURL.path) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(shape)
+            } else {
+                shape
+                    .fill(Color.primary.opacity(0.08))
+                    .overlay(
+                        Image(systemName: "applewatch")
+                            .font(.title3)
+                            .foregroundColor(.secondary)
+                    )
             }
         }
     }
@@ -573,16 +620,16 @@ private struct WatchFaceDetailSheet: View {
                             image
                                 .resizable()
                                 .scaledToFit()
-                                .frame(maxHeight: 260)
+                                .frame(maxHeight: 210)
                                 .clipShape(previewShape)
                         case .failure:
                             Image(systemName: "photo")
                                 .font(.largeTitle)
                                 .foregroundColor(.secondary)
-                                .frame(height: 180)
+                                .frame(height: 160)
                         default:
                             ProgressView()
-                                .frame(height: 180)
+                                .frame(height: 160)
                         }
                     }
 
@@ -616,22 +663,28 @@ private struct WatchFaceDetailSheet: View {
                         }
                     }
                     .liquidGlassCard()
-
-                    Button(action: onDownload) {
-                        HStack {
-                            if isDownloading {
-                                ProgressView().scaleEffect(0.85)
-                            } else {
-                                Image(systemName: "arrow.down.circle.fill")
-                            }
-                            Text(isDownloading ? "다운로드 중..." : "다운로드 및 보관함 저장")
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .liquidGlassButton(prominent: true)
-                    .disabled(isDownloading)
                 }
-                .padding()
+                .padding(.horizontal)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button(action: onDownload) {
+                    HStack {
+                        if isDownloading {
+                            ProgressView().scaleEffect(0.85)
+                        } else {
+                            Image(systemName: "arrow.down.circle.fill")
+                        }
+                        Text(isDownloading ? "다운로드 중..." : "다운로드 및 보관함 저장")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .liquidGlassButton(prominent: true)
+                .disabled(isDownloading)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
             }
             .background(LiquidGlassBackground())
             .navigationTitle("워치페이스 상세")
@@ -642,7 +695,8 @@ private struct WatchFaceDetailSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.68), .large])
+        .presentationDragIndicator(.visible)
     }
 
     private var previewShape: AnyShape {

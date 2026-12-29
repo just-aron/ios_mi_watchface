@@ -5,6 +5,7 @@ struct WatchFaceFile: Identifiable, Equatable {
     let id = UUID()
     let fileName: String
     let fileURL: URL?
+    let previewImageURL: URL?
     let data: Data
     let sizeBytes: Int
     let md5Bytes: Data
@@ -12,7 +13,7 @@ struct WatchFaceFile: Identifiable, Equatable {
     let crc32: UInt32
     let addedAt: Date
 
-    static func load(from url: URL) throws -> WatchFaceFile {
+    static func load(from url: URL, previewImageURL: URL? = nil) throws -> WatchFaceFile {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed {
@@ -32,12 +33,19 @@ struct WatchFaceFile: Identifiable, Equatable {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let modDate = (attrs?[.modificationDate] as? Date) ?? Date()
 
-        return make(fileName: url.lastPathComponent, fileURL: url, data: data, addedAt: modDate)
+        return make(
+            fileName: url.lastPathComponent,
+            fileURL: url,
+            previewImageURL: previewImageURL,
+            data: data,
+            addedAt: modDate
+        )
     }
 
     static func make(
         fileName: String,
         fileURL: URL?,
+        previewImageURL: URL? = nil,
         data: Data,
         addedAt: Date = Date()
     ) -> WatchFaceFile {
@@ -49,6 +57,7 @@ struct WatchFaceFile: Identifiable, Equatable {
         return WatchFaceFile(
             fileName: fileName,
             fileURL: fileURL,
+            previewImageURL: previewImageURL,
             data: data,
             sizeBytes: data.count,
             md5Bytes: md5Bytes,

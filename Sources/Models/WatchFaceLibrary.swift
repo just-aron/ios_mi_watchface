@@ -16,6 +16,18 @@ final class WatchFaceLibrary: ObservableObject {
         return dir
     }
 
+    private var previewsDirectory: URL {
+        let dir = libraryDirectory.appendingPathComponent(".previews", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func previewURL(forMD5 md5Hex: String) -> URL {
+        previewsDirectory.appendingPathComponent("\(md5Hex).img")
+    }
+
     init() {
         reload()
     }
@@ -33,7 +45,22 @@ final class WatchFaceLibrary: ObservableObject {
 
         let loaded = urls
             .filter { allowedExtensions.contains($0.pathExtension.lowercased()) || $0.pathExtension.isEmpty }
-            .compactMap { try? WatchFaceFile.load(from: $0) }
+            .compactMap { url -> WatchFaceFile? in
+                guard let base = try? WatchFaceFile.load(from: url) else { return nil }
+                let cachedPreview = previewURL(forMD5: base.md5Hex)
+                let preview = fm.fileExists(atPath: cachedPreview.path) ? cachedPreview : nil
+                return WatchFaceFile(
+                    fileName: base.fileName,
+                    fileURL: base.fileURL,
+                    previewImageURL: preview,
+                    data: base.data,
+                    sizeBytes: base.sizeBytes,
+                    md5Bytes: base.md5Bytes,
+                    md5Hex: base.md5Hex,
+                    crc32: base.crc32,
+                    addedAt: base.addedAt
+                )
+            }
             .sorted { $0.addedAt > $1.addedAt }
 
         items = loaded
@@ -47,7 +74,11 @@ final class WatchFaceLibrary: ObservableObject {
     }
 
     @discardableResult
-    func saveDownloadedData(_ data: Data, suggestedFileName: String) throws -> WatchFaceFile {
+    func saveDownloadedData(
+        _ data: Data,
+        suggestedFileName: String,
+        previewImageData: Data? = nil
+    ) throws -> WatchFaceFile {
         guard !data.isEmpty else {
             throw NSError(
                 domain: "WatchFaceLibrary",
@@ -71,10 +102,26 @@ final class WatchFaceLibrary: ObservableObject {
         let sanitized = sanitizeFileName(finalName)
         let targetURL = uniqueDestinationURL(for: sanitized)
         try finalData.write(to: targetURL, options: [.atomic])
-        let file = try WatchFaceFile.load(from: targetURL)
+        let baseFile = try WatchFaceFile.load(from: targetURL)
+        var savedPreviewURL: URL?
+        if let previewImageData, !previewImageData.isEmpty {
+            let pURL = previewURL(forMD5: baseFile.md5Hex)
+            try? previewImageData.write(to: pURL, options: [.atomic])
+            if FileManager.default.fileExists(atPath: pURL.path) {
+                savedPreviewURL = pURL
+            }
+        }
         reload()
-        selectedFile = file
-        return file
+        let finalFile = items.first(where: { $0.md5Hex == baseFile.md5Hex && $0.fileName == baseFile.fileName })
+            ?? WatchFaceFile.make(
+                fileName: baseFile.fileName,
+                fileURL: targetURL,
+                previewImageURL: savedPreviewURL,
+                data: baseFile.data,
+                addedAt: baseFile.addedAt
+            )
+        selectedFile = finalFile
+        return finalFile
     }
 
     func resolveWatchFaceBinary(for file: WatchFaceFile) -> WatchFaceFile {
@@ -110,6 +157,10 @@ final class WatchFaceLibrary: ObservableObject {
         }
         if selectedFile == file {
             selectedFile = nil
+        }
+        let stillUsed = items.contains { $0.id != file.id && $0.md5Hex == file.md5Hex }
+        if !stillUsed {
+            try? FileManager.default.removeItem(at: previewURL(forMD5: file.md5Hex))
         }
         reload()
     }

@@ -89,6 +89,7 @@ private struct WatchUploadView: View {
     var onOpenAccount: () -> Void
 
     @State private var filterXiaomiOnly: Bool = false
+    @State private var facePendingDelete: InstalledWatchFace?
 
     private var isAuthKeyValid: Bool {
         guard let data = XiaomiCrypto.parseHex(authKeyHex) else { return false }
@@ -101,6 +102,9 @@ private struct WatchUploadView: View {
                 VStack(spacing: 16) {
                     statusCard
                     selectedWatchFaceCard
+                    if ble.hasActiveConnection {
+                        installedWatchFacesCard
+                    }
                     scanCard
                 }
                 .padding(.horizontal, 16)
@@ -108,6 +112,23 @@ private struct WatchUploadView: View {
             }
             .background(LiquidGlassBackground())
             .navigationTitle("RedmiFaceUploader")
+            .alert(
+                "워치페이스 삭제",
+                isPresented: Binding(
+                    get: { facePendingDelete != nil },
+                    set: { if !$0 { facePendingDelete = nil } }
+                ),
+                presenting: facePendingDelete
+            ) { face in
+                Button("삭제", role: .destructive) {
+                    Task {
+                        await ble.deleteInstalledWatchFace(face, authKeyHex: authKeyHex)
+                    }
+                }
+                Button("취소", role: .cancel) {}
+            } message: { face in
+                Text("'\(face.name)' 워치페이스를 워치에서 삭제할까요?")
+            }
         }
     }
 
@@ -168,15 +189,22 @@ private struct WatchUploadView: View {
             }
 
             if let file = library.selectedFile {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(file.fileName)
-                        .font(.subheadline.weight(.semibold))
-                    Text("크기: \(file.formattedSize) · CRC32: \(file.crc32Hex)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text("MD5: \(file.md5Hex)")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(.secondary)
+                HStack(spacing: 12) {
+                    LocalWatchFaceThumbnail(previewURL: file.previewImageURL)
+                        .frame(width: 56, height: 68)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(file.fileName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                        Text("크기: \(file.formattedSize) · CRC32: \(file.crc32Hex)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text("MD5: \(file.md5Hex)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -187,13 +215,25 @@ private struct WatchUploadView: View {
                     .foregroundColor(.secondary)
             }
 
-            if ble.isBusy || ble.uploadProgress > 0 {
+            if ble.isBusy {
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: ble.uploadProgress)
                     Text("전송 진행률: \(Int(ble.uploadProgress * 100))%")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
+            } else if let doneMsg = ble.installCompletedMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                    Text(doneMsg)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.green)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.14), in: Capsule())
             }
 
             Button {
@@ -208,6 +248,81 @@ private struct WatchUploadView: View {
             }
             .liquidGlassButton(prominent: true)
             .disabled(library.selectedFile == nil || ble.connectedDeviceName == nil || !isAuthKeyValid || ble.isBusy)
+        }
+        .liquidGlassCard()
+    }
+
+    private var installedWatchFacesCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("워치에 설치된 워치페이스", systemImage: "square.stack.3d.up")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    Task {
+                        await ble.fetchInstalledWatchFaces(authKeyHex: authKeyHex)
+                    }
+                } label: {
+                    if ble.isLoadingWatchFaces {
+                        ProgressView().scaleEffect(0.75)
+                    } else {
+                        Text(ble.installedWatchFaces.isEmpty ? "목록 불러오기" : "새로고침")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .liquidGlassButton(prominent: false)
+                .disabled(ble.isBusy || ble.isLoadingWatchFaces || !isAuthKeyValid)
+            }
+
+            if ble.installedWatchFaces.isEmpty {
+                Text("'목록 불러오기'를 누르면 워치에 설치된 워치페이스를 확인하고, 적용하거나 삭제할 수 있습니다.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(ble.installedWatchFaces) { face in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(face.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                if face.isActive {
+                                    GlassStatusPill(text: "사용 중", color: .green)
+                                } else if !face.canDelete {
+                                    GlassStatusPill(text: "기본", color: .secondary)
+                                }
+                            }
+                            Text("ID: \(face.id)")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if !face.isActive {
+                            Button("적용") {
+                                Task {
+                                    await ble.activateInstalledWatchFace(face, authKeyHex: authKeyHex)
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .liquidGlassButton(prominent: false)
+                            .disabled(ble.isBusy || ble.isLoadingWatchFaces)
+                        }
+                        if face.canDelete && !face.isActive {
+                            Button(role: .destructive) {
+                                facePendingDelete = face
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .tint(.red)
+                            .liquidGlassButton(prominent: false)
+                            .disabled(ble.isBusy || ble.isLoadingWatchFaces)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
         }
         .liquidGlassCard()
     }

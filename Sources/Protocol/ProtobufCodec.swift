@@ -170,6 +170,58 @@ struct PBMessage {
     func message(_ field: Int) -> PBMessage? {
         blobs[field].flatMap(PBMessage.init)
     }
+
+    static func repeatedBlobs(in data: Data, fieldNumber targetField: Int) -> [Data] {
+        let b = [UInt8](data)
+        var i = 0
+        var results: [Data] = []
+
+        func readVarint() -> UInt64? {
+            var result: UInt64 = 0
+            var shift: UInt64 = 0
+            while i < b.count, shift < 64 {
+                let x = b[i]
+                i += 1
+                result |= UInt64(x & 0x7F) << shift
+                if (x & 0x80) == 0 { return result }
+                shift += 7
+            }
+            return nil
+        }
+
+        while i < b.count {
+            guard let key = readVarint() else { break }
+            let field = Int(key >> 3)
+            switch key & 7 {
+            case 0:
+                guard readVarint() != nil else { return results }
+            case 1:
+                guard b.count - i >= 8 else { return results }
+                i += 8
+            case 2:
+                guard let n = readVarint(), n <= UInt64(b.count - i) else { return results }
+                let slice = Data(b[i..<(i + Int(n))])
+                if field == targetField {
+                    results.append(slice)
+                }
+                i += Int(n)
+            case 5:
+                guard b.count - i >= 4 else { return results }
+                i += 4
+            default:
+                return results
+            }
+        }
+        return results
+    }
+}
+
+struct InstalledWatchFace: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let isActive: Bool
+    let canDelete: Bool
+    let version: UInt64
 }
 
 // MARK: - WatchFace Binary Metadata Parser
@@ -224,11 +276,15 @@ enum WearPacketBuilder {
     static let subtypeAuthConfirm: UInt64 = 27
 
     static let typeWatchFace: UInt64 = 4
+    static let subtypeWatchFaceList: UInt64 = 0
+    static let subtypeWatchFaceSetActive: UInt64 = 1
+    static let subtypeWatchFaceDelete: UInt64 = 2
     static let subtypeWatchFacePrepare: UInt64 = 4
     static let subtypeWatchFaceResult: UInt64 = 5
 
     static let typeMass: UInt64 = 22
     static let subtypeMassPrepare: UInt64 = 0
+    static let subtypeMassControl: UInt64 = 1
 
     /// Step 1: Command{1: 1, 2: 26, 3: Account{30: AppVerify{1: phoneNonce}}}
     static func buildGetNonceRequest(phoneNonce: Data) -> Data {
@@ -300,6 +356,76 @@ enum WearPacketBuilder {
             }
         }
         return (packet.data, keys)
+    }
+
+    /// Command{1: 4, 2: 0} — list installed watchfaces on the watch.
+    static func buildWatchFaceListRequest() -> Data {
+        var packet = ProtobufWriter()
+        packet.writeVarintField(1, typeWatchFace)
+        packet.writeVarintField(2, subtypeWatchFaceList)
+        return packet.data
+    }
+
+    /// Command{1: 4, 2: 1, 6: Face{2: watchFaceId}} — switch active watchface.
+    static func buildWatchFaceSetActiveRequest(watchFaceId: String) -> Data {
+        var packet = ProtobufWriter()
+        packet.writeVarintField(1, typeWatchFace)
+        packet.writeVarintField(2, subtypeWatchFaceSetActive)
+        packet.writeMessage(fieldNumber: 6) { face in
+            face.writeString(fieldNumber: 2, value: watchFaceId)
+        }
+        return packet.data
+    }
+
+    /// Command{1: 4, 2: 2, 6: Face{2: watchFaceId}} — remove installed watchface.
+    static func buildWatchFaceDeleteRequest(watchFaceId: String) -> Data {
+        var packet = ProtobufWriter()
+        packet.writeVarintField(1, typeWatchFace)
+        packet.writeVarintField(2, subtypeWatchFaceDelete)
+        packet.writeMessage(fieldNumber: 6) { face in
+            face.writeString(fieldNumber: 2, value: watchFaceId)
+        }
+        return packet.data
+    }
+
+    /// Command{1: 22, 2: 1, 24: Mass{3: Control{1: 1(cancel), 2: dataType, 3: md5}}}
+    static func buildMassControlCancelRequest(dataType: UInt32 = 16, md5: Data) -> Data {
+        var packet = ProtobufWriter()
+        packet.writeVarintField(1, typeMass)
+        packet.writeVarintField(2, subtypeMassControl)
+        packet.writeMessage(fieldNumber: 24) { mass in
+            mass.writeMessage(fieldNumber: 3) { control in
+                control.writeVarintField(1, 1)
+                control.writeVarintField(2, UInt64(dataType))
+                control.writeBytes(fieldNumber: 3, value: md5)
+            }
+        }
+        return packet.data
+    }
+
+    /// Parses Command{4, 0} -> watchface(6).watchfaceList(1).repeated(1)
+    static func parseInstalledWatchFaces(from message: PBMessage) -> [InstalledWatchFace] {
+        guard let listBlob = message.message(6)?.blobs[1] else { return [] }
+        let items = PBMessage.repeatedBlobs(in: listBlob, fieldNumber: 1)
+        return items.compactMap { itemBlob in
+            guard let item = PBMessage(itemBlob),
+                  let idData = item.blobs[1],
+                  let id = String(data: idData, encoding: .utf8),
+                  !id.isEmpty else {
+                return nil
+            }
+            let name = item.blobs[2].flatMap { String(data: $0, encoding: .utf8) } ?? id
+            let isActive = (item.varints[3] ?? 0) != 0
+            let canDelete = (item.varints[4] ?? 0) != 0
+            let version = item.varints[5] ?? 0
+            return InstalledWatchFace(
+                id: id,
+                name: name.isEmpty ? id : name,
+                isActive: isActive,
+                canDelete: canDelete,
+                version: version
+            )
+        }
     }
 
     /// Command{1: 4, 2: 4, 6: Face{6: Prepare{1: watchFaceId, 2: size, 3: version}}}

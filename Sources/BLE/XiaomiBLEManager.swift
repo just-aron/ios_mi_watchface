@@ -46,6 +46,9 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     @Published var connectedDeviceID: UUID?
     @Published var discoveredGATT: [String] = []
     @Published var uploadProgress: Double = 0
+    @Published var installCompletedMessage: String?
+    @Published var installedWatchFaces: [InstalledWatchFace] = []
+    @Published var isLoadingWatchFaces: Bool = false
     @Published var isAuthenticated: Bool = false
     @Published var isBusy: Bool = false
     @Published var logs: [String] = []
@@ -219,6 +222,8 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         connectedDeviceName = nil
         resetSessionState()
         uploadProgress = 0
+        installCompletedMessage = nil
+        installedWatchFaces = []
         if connectionState != .scanning {
             connectionState = .idle
         }
@@ -338,6 +343,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         isBusy = true
         isUploadingCanceled = false
         uploadProgress = 0
+        installCompletedMessage = nil
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -390,15 +396,36 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("→ Mass Prepare (22/0)")
             try await sendCommand(massPrepare, encrypted: true, on: peripheral, to: txChar)
 
-            let massReply = try await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8)
-            guard let ack = massReply.message(24)?.message(2) else {
+            var massReply = try await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8)
+            guard var ack = massReply.message(24)?.message(2) else {
                 throw NSError(domain: "Mass", code: -1, userInfo: [NSLocalizedDescriptionKey: "22/0 응답 형식이 예상과 다릅니다."])
             }
-            let massStatus = ack.varints[2] ?? 0
-            let massComp = ack.varints[3] ?? 0
-            let massResume = ack.varints[4] ?? 0
-            let massMaxLen = ack.varints[5] ?? 0
+            var massStatus = ack.varints[2] ?? 0
+            var massComp = ack.varints[3] ?? 0
+            var massResume = ack.varints[4] ?? 0
+            var massMaxLen = ack.varints[5] ?? 0
             log("← 22/0 응답 필드: status=\(massStatus), comp=\(massComp), resume=\(massResume), maxLen=\(massMaxLen)")
+
+            // Auto-cancel stale incomplete cache (22/1) and retry 22/0 cleanly from 0
+            if massStatus == 0 && massResume > 0 {
+                log("미완료 임시 캐시(resume=\(massResume)B) 감지 — 22/1 취소 후 처음부터 재시도")
+                let cancelReq = WearPacketBuilder.buildMassControlCancelRequest(dataType: 16, md5: targetFile.md5Bytes)
+                try await sendCommand(cancelReq, encrypted: true, on: peripheral, to: txChar)
+                try await Task.sleep(nanoseconds: 350_000_000)
+
+                try await sendCommand(massPrepare, encrypted: true, on: peripheral, to: txChar)
+                if let retryReply = try? await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8),
+                   let retryAck = retryReply.message(24)?.message(2) {
+                    massReply = retryReply
+                    ack = retryAck
+                    massStatus = retryAck.varints[2] ?? 0
+                    massComp = retryAck.varints[3] ?? 0
+                    massResume = retryAck.varints[4] ?? 0
+                    massMaxLen = retryAck.varints[5] ?? 0
+                    log("← 22/0 재요청 결과: status=\(massStatus), comp=\(massComp), resume=\(massResume), maxLen=\(massMaxLen)")
+                }
+            }
+
             guard massStatus == 0 else {
                 let reason = Self.describePrepareCode(massStatus)
                 throw NSError(domain: "Mass", code: Int(massStatus), userInfo: [NSLocalizedDescriptionKey: "워치가 22/0 대용량 전송을 거부했습니다 (코드: \(massStatus) — \(reason))"])
@@ -487,20 +514,122 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
             // Step 6: Wait for 4/5 install result
             log("모든 슬라이스 전송 완료 — 워치 설치 확인(4/5) 대기 중...")
+            var doneText = "전송 완료! 워치 화면을 확인해 주세요."
             if let installCode = try? await waitForInstallResult(timeoutSeconds: 15) {
                 if installCode == 2 || installCode == 3 {
                     log("워치페이스 설치 완료! (코드: \(installCode))")
+                    doneText = "워치페이스 설치 완료!"
                 } else {
                     log("워치 설치 결과 코드: \(installCode)")
+                    doneText = "전송 완료 (설치 코드: \(installCode))"
                 }
             } else {
                 log("설치 확인 응답 대기 종료 — 워치 화면을 확인해 주세요.")
             }
 
+            uploadProgress = 0
+            installCompletedMessage = doneText
             connectionState = .authenticated
+
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self, self.installCompletedMessage == doneText else { return }
+                self.installCompletedMessage = nil
+            }
         } catch {
+            uploadProgress = 0
             log("오류: \(error.localizedDescription)")
             connectionState = .error
+        }
+    }
+
+    // MARK: - Installed WatchFace Management (4/0 List, 4/1 Apply, 4/2 Delete)
+
+    func fetchInstalledWatchFaces(authKeyHex: String) async {
+        guard !isBusy, !isLoadingWatchFaces else { return }
+        guard let peripheral = activePeripheral, peripheral.state == .connected else {
+            log("오류: 워치가 연결되어 있지 않습니다.")
+            return
+        }
+
+        isLoadingWatchFaces = true
+        defer { isLoadingWatchFaces = false }
+
+        do {
+            if !isAuthenticated || sessionKeys == nil {
+                try await authenticate(authKeyHex: authKeyHex)
+            }
+            guard let txChar = writeCharacteristic else {
+                throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F)이 없습니다."])
+            }
+            log("→ 설치된 워치페이스 목록 요청 (4/0)")
+            try await sendCommand(WearPacketBuilder.buildWatchFaceListRequest(), encrypted: true, on: peripheral, to: txChar)
+            let reply = try await waitForCommand(expectedType: 4, expectedSubtype: 0, timeoutSeconds: 8)
+            let list = WearPacketBuilder.parseInstalledWatchFaces(from: reply)
+            installedWatchFaces = list
+            log("← 설치된 워치페이스 \(list.count)개 조회 완료")
+        } catch {
+            log("워치페이스 목록 조회 실패: \(error.localizedDescription)")
+        }
+    }
+
+    func activateInstalledWatchFace(_ face: InstalledWatchFace, authKeyHex: String) async {
+        guard !isBusy, !isLoadingWatchFaces else { return }
+        guard let peripheral = activePeripheral, peripheral.state == .connected else {
+            log("오류: 워치가 연결되어 있지 않습니다.")
+            return
+        }
+
+        isLoadingWatchFaces = true
+        defer { isLoadingWatchFaces = false }
+
+        do {
+            if !isAuthenticated || sessionKeys == nil {
+                try await authenticate(authKeyHex: authKeyHex)
+            }
+            guard let txChar = writeCharacteristic else {
+                throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F)이 없습니다."])
+            }
+            log("→ 워치페이스 적용 요청 (4/1): \(face.name) (\(face.id))")
+            try await sendCommand(WearPacketBuilder.buildWatchFaceSetActiveRequest(watchFaceId: face.id), encrypted: true, on: peripheral, to: txChar)
+            _ = try? await waitForCommand(expectedType: 4, expectedSubtype: 1, timeoutSeconds: 6)
+            log("워치페이스 적용 완료: \(face.name)")
+            isLoadingWatchFaces = false
+            await fetchInstalledWatchFaces(authKeyHex: authKeyHex)
+        } catch {
+            log("워치페이스 적용 실패: \(error.localizedDescription)")
+        }
+    }
+
+    func deleteInstalledWatchFace(_ face: InstalledWatchFace, authKeyHex: String) async {
+        guard face.canDelete && !face.isActive else {
+            log("기본 또는 현재 사용 중인 워치페이스는 삭제할 수 없습니다.")
+            return
+        }
+        guard !isBusy, !isLoadingWatchFaces else { return }
+        guard let peripheral = activePeripheral, peripheral.state == .connected else {
+            log("오류: 워치가 연결되어 있지 않습니다.")
+            return
+        }
+
+        isLoadingWatchFaces = true
+        defer { isLoadingWatchFaces = false }
+
+        do {
+            if !isAuthenticated || sessionKeys == nil {
+                try await authenticate(authKeyHex: authKeyHex)
+            }
+            guard let txChar = writeCharacteristic else {
+                throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F)이 없습니다."])
+            }
+            log("→ 워치페이스 삭제 요청 (4/2): \(face.name) (\(face.id))")
+            try await sendCommand(WearPacketBuilder.buildWatchFaceDeleteRequest(watchFaceId: face.id), encrypted: true, on: peripheral, to: txChar)
+            _ = try? await waitForCommand(expectedType: 4, expectedSubtype: 2, timeoutSeconds: 6)
+            log("워치페이스 삭제 요청 완료: \(face.name)")
+            isLoadingWatchFaces = false
+            await fetchInstalledWatchFaces(authKeyHex: authKeyHex)
+        } catch {
+            log("워치페이스 삭제 실패: \(error.localizedDescription)")
         }
     }
 
@@ -813,6 +942,7 @@ extension XiaomiBLEManager: CBCentralManagerDelegate {
         Task { @MainActor in
             connectedDeviceID = nil
             connectedDeviceName = nil
+            installedWatchFaces = []
             resetSessionState()
             connectionState = .idle
             cancelAllWaiters(
