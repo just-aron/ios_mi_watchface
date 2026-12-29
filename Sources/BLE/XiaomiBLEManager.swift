@@ -1,5 +1,6 @@
 import CoreBluetooth
 import Foundation
+import UIKit
 
 struct DiscoveredBLEDevice: Identifiable, Equatable {
     let id: UUID
@@ -66,17 +67,24 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     private var sessionKeys: XiaomiSessionKeys?
     private var sessionConfigured: Bool = false
     private var isUploadingCanceled: Bool = false
+    private var uploadTask: Task<Void, Never>?
 
     // Async waiters
     private var sessionConfigContinuation: CheckedContinuation<Void, Error>?
+    private var sessionConfigToken: UUID?
     private var commandContinuation: CheckedContinuation<PBMessage, Error>?
+    private var commandWaiterToken: UUID?
     private var expectedCommandFilter: (type: UInt64, subtype: UInt64)?
     private var pendingUploadSeqs: [UInt8] = []
     private var ackedUploadSlices: Int = 0
     private var nackResendSeqs: [UInt8] = []
     private var ackWaiter: CheckedContinuation<Void, Error>?
+    private var ackWaiterToken: UUID?
     private var writeReadyContinuation: CheckedContinuation<Void, Error>?
+    private var writeReadyToken: UUID?
     private var installResultContinuation: CheckedContinuation<UInt64, Error>?
+    private var installResultToken: UUID?
+    private var receivedInstallCode: UInt64?
     private var currentInstallWatchFaceID: String?
 
     private let uploadWindow = 2
@@ -197,6 +205,8 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
     func disconnect() {
         isUploadingCanceled = true
+        uploadTask?.cancel()
+        uploadTask = nil
         cancelAllWaiters(with: CancellationError())
         if let peripheral = activePeripheral {
             log("사용자 요청으로 연결 해제")
@@ -224,6 +234,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         sessionKeys = nil
         sessionConfigured = false
         isAuthenticated = false
+        receivedInstallCode = nil
         currentInstallWatchFaceID = nil
     }
 
@@ -294,6 +305,16 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
     // MARK: - WatchFace Upload (4/4 -> 22/0 -> Mass Slices -> 4/5)
 
+    func startUploadWatchFace(_ file: WatchFaceFile, authKeyHex: String) {
+        guard !isBusy else { return }
+        uploadTask?.cancel()
+        uploadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.uploadWatchFace(file, authKeyHex: authKeyHex)
+            self.uploadTask = nil
+        }
+    }
+
     func uploadWatchFace(_ file: WatchFaceFile, authKeyHex: String) async {
         guard !isBusy else { return }
         guard let peripheral = activePeripheral, peripheral.state == .connected else {
@@ -317,7 +338,11 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         isBusy = true
         isUploadingCanceled = false
         uploadProgress = 0
-        defer { isBusy = false }
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = false
+            isBusy = false
+        }
 
         do {
             if !isAuthenticated || sessionKeys == nil {
@@ -329,6 +354,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
             connectionState = .uploading
             let meta = WatchFaceBinaryParser.extractMetadata(from: targetFile)
+            receivedInstallCode = nil
             currentInstallWatchFaceID = meta.id
             log("워치페이스 준비: id=\(meta.id), ver=\(meta.version), size=\(targetFile.sizeBytes)B, md5=\(targetFile.md5Hex)")
 
@@ -392,8 +418,20 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             ackedUploadSlices = 0
             nackResendSeqs.removeAll()
             var nextSliceIndex = 0
+            if massResume > 0 {
+                let resumeEnvelopeOffset = 22 + Int(massResume)
+                if resumeEnvelopeOffset < envelope.count {
+                    let startSlice = resumeEnvelopeOffset / sliceSize
+                    if startSlice > 0 && startSlice < totalSlices {
+                        nextSliceIndex = startSlice
+                        ackedUploadSlices = startSlice
+                        uploadProgress = Double(ackedUploadSlices) / Double(totalSlices)
+                        log("이어받기(resume=\(massResume)B) — 슬라이스 \(nextSliceIndex + 1)/\(totalSlices)부터 전송 재개")
+                    }
+                }
+            }
             var nackRetries = 0
-            var lastLoggedSlice = 0
+            var lastLoggedSlice = ackedUploadSlices
 
             while ackedUploadSlices < totalSlices {
                 if isUploadingCanceled || Task.isCancelled {
@@ -518,14 +556,18 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
     private func waitForWriteReady(on peripheral: CBPeripheral, timeoutSeconds: Double = 5) async throws {
         if peripheral.canSendWriteWithoutResponse { return }
+        writeReadyToken = nil
         writeReadyContinuation?.resume(throwing: CancellationError())
         writeReadyContinuation = nil
 
+        let token = UUID()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.writeReadyToken = token
             self.writeReadyContinuation = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard let self, let cont = self.writeReadyContinuation else { return }
+                guard let self, self.writeReadyToken == token, let cont = self.writeReadyContinuation else { return }
+                self.writeReadyToken = nil
                 self.writeReadyContinuation = nil
                 cont.resume(throwing: NSError(
                     domain: "BLE",
@@ -540,14 +582,18 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
     private func waitForSessionConfig(timeoutSeconds: Double) async throws {
         if sessionConfigured { return }
+        sessionConfigToken = nil
         sessionConfigContinuation?.resume(throwing: CancellationError())
         sessionConfigContinuation = nil
 
+        let token = UUID()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.sessionConfigToken = token
             self.sessionConfigContinuation = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard let self, let cont = self.sessionConfigContinuation else { return }
+                guard let self, self.sessionConfigToken == token, let cont = self.sessionConfigContinuation else { return }
+                self.sessionConfigToken = nil
                 self.sessionConfigContinuation = nil
                 cont.resume(throwing: NSError(
                     domain: "BLE",
@@ -563,16 +609,20 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         expectedSubtype: UInt64,
         timeoutSeconds: Double
     ) async throws -> PBMessage {
+        commandWaiterToken = nil
         expectedCommandFilter = nil
         commandContinuation?.resume(throwing: CancellationError())
         commandContinuation = nil
 
+        let token = UUID()
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PBMessage, Error>) in
+            self.commandWaiterToken = token
             self.expectedCommandFilter = (expectedType, expectedSubtype)
             self.commandContinuation = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard let self, let cont = self.commandContinuation else { return }
+                guard let self, self.commandWaiterToken == token, let cont = self.commandContinuation else { return }
+                self.commandWaiterToken = nil
                 self.expectedCommandFilter = nil
                 self.commandContinuation = nil
                 cont.resume(throwing: NSError(
@@ -585,14 +635,18 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     }
 
     private func waitForAckProgress(timeoutSeconds: Double) async throws {
+        ackWaiterToken = nil
         ackWaiter?.resume(throwing: CancellationError())
         ackWaiter = nil
 
+        let token = UUID()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.ackWaiterToken = token
             self.ackWaiter = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard let self, let cont = self.ackWaiter else { return }
+                guard let self, self.ackWaiterToken == token, let cont = self.ackWaiter else { return }
+                self.ackWaiterToken = nil
                 self.ackWaiter = nil
                 cont.resume(throwing: NSError(
                     domain: "BLE",
@@ -604,14 +658,22 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     }
 
     private func waitForInstallResult(timeoutSeconds: Double) async throws -> UInt64 {
+        if let code = receivedInstallCode {
+            receivedInstallCode = nil
+            return code
+        }
+        installResultToken = nil
         installResultContinuation?.resume(throwing: CancellationError())
         installResultContinuation = nil
 
+        let token = UUID()
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt64, Error>) in
+            self.installResultToken = token
             self.installResultContinuation = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard let self, let cont = self.installResultContinuation else { return }
+                guard let self, self.installResultToken == token, let cont = self.installResultContinuation else { return }
+                self.installResultToken = nil
                 self.installResultContinuation = nil
                 cont.resume(throwing: NSError(
                     domain: "BLE",
@@ -623,11 +685,11 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     }
 
     private func cancelAllWaiters(with error: Error) {
-        if let c = sessionConfigContinuation { sessionConfigContinuation = nil; c.resume(throwing: error) }
-        if let c = commandContinuation { expectedCommandFilter = nil; commandContinuation = nil; c.resume(throwing: error) }
-        if let c = ackWaiter { ackWaiter = nil; c.resume(throwing: error) }
-        if let c = writeReadyContinuation { writeReadyContinuation = nil; c.resume(throwing: error) }
-        if let c = installResultContinuation { installResultContinuation = nil; c.resume(throwing: error) }
+        if let c = sessionConfigContinuation { sessionConfigToken = nil; sessionConfigContinuation = nil; c.resume(throwing: error) }
+        if let c = commandContinuation { commandWaiterToken = nil; expectedCommandFilter = nil; commandContinuation = nil; c.resume(throwing: error) }
+        if let c = ackWaiter { ackWaiterToken = nil; ackWaiter = nil; c.resume(throwing: error) }
+        if let c = writeReadyContinuation { writeReadyToken = nil; writeReadyContinuation = nil; c.resume(throwing: error) }
+        if let c = installResultContinuation { installResultToken = nil; installResultContinuation = nil; c.resume(throwing: error) }
     }
 
     // MARK: - Device List Helpers
@@ -875,6 +937,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             sessionConfigured = true
             log("← SessionConfig ACK")
             if let cont = sessionConfigContinuation {
+                sessionConfigToken = nil
                 sessionConfigContinuation = nil
                 cont.resume()
             }
@@ -885,6 +948,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
                 pendingUploadSeqs.removeFirst(count)
                 ackedUploadSlices += count
                 if let cont = ackWaiter {
+                    ackWaiterToken = nil
                     ackWaiter = nil
                     cont.resume()
                 }
@@ -902,6 +966,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             log("← NACK seq=\(packet.seq), 재전송 예약 \(resend.count)건")
             nackResendSeqs = resend
             if let cont = ackWaiter {
+                ackWaiterToken = nil
                 ackWaiter = nil
                 cont.resume()
             }
@@ -949,10 +1014,13 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
                let code = result.varints[2] {
                 if currentInstallWatchFaceID == nil || result.blobs[1] == Data((currentInstallWatchFaceID ?? "").utf8) {
                     if let cont = installResultContinuation {
+                        installResultToken = nil
                         installResultContinuation = nil
                         cont.resume(returning: code)
-                        return
+                    } else {
+                        receivedInstallCode = code
                     }
+                    return
                 }
             }
 
@@ -961,6 +1029,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
                    filter.type != msgType || filter.subtype != msgSub {
                     return
                 }
+                commandWaiterToken = nil
                 expectedCommandFilter = nil
                 commandContinuation = nil
                 cont.resume(returning: msg)
@@ -974,6 +1043,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
     nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         Task { @MainActor in
             if let cont = writeReadyContinuation {
+                writeReadyToken = nil
                 writeReadyContinuation = nil
                 cont.resume()
             }

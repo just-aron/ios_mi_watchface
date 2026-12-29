@@ -46,6 +46,31 @@ struct ContentView: View {
                 }
                 .tag(3)
         }
+        .overlay(alignment: .top) {
+            if ble.isBusy && selectedTab != 0 {
+                Button {
+                    selectedTab = 0
+                } label: {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                        Text("워치페이스 전송 중 \(Int(ble.uploadProgress * 100))%")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.primary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCard(cornerRadius: 20, padding: 2)
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .task {
             await miCloud.autoLoginOnLaunch()
         }
@@ -173,9 +198,7 @@ private struct WatchUploadView: View {
 
             Button {
                 guard let file = library.selectedFile else { return }
-                Task {
-                    await ble.uploadWatchFace(file, authKeyHex: authKeyHex)
-                }
+                ble.startUploadWatchFace(file, authKeyHex: authKeyHex)
             } label: {
                 Label(
                     ble.isBusy ? "전송 중..." : "인증 + 워치페이스 전송",
