@@ -114,7 +114,7 @@ private struct WatchUploadView: View {
                 .padding(.vertical, 12)
             }
             .background(LiquidGlassBackground())
-            .navigationTitle("RedmiFaceUploader")
+            .navigationTitle("Mi Face Uploader")
             .alert(
                 "워치페이스 삭제",
                 isPresented: Binding(

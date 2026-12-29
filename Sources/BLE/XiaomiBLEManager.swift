@@ -121,7 +121,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     }
 
     func exportLogText() -> String {
-        var header = "RedmiFaceUploader BLE Log\n"
+        var header = "Mi Face Uploader BLE Log\n"
         header += "상태: \(connectionState.rawValue)\n"
         header += "블루투스: \(bluetoothStateText)\n"
         if !discoveredGATT.isEmpty {
@@ -291,7 +291,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             phoneNonce: phoneNonce,
             watchNonce: watchNonce,
             watchHmac: watchHmac,
-            deviceName: "RedmiFaceUploader"
+            deviceName: "Mi Face Uploader"
         )
         sessionKeys = confirm.keys
         log("→ Auth 2/2 (appConfirm, \(confirm.command.count)B)")
