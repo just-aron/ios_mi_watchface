@@ -104,9 +104,10 @@ final class WatchFaceLibrary: ObservableObject {
         try finalData.write(to: targetURL, options: [.atomic])
         let baseFile = try WatchFaceFile.load(from: targetURL)
         var savedPreviewURL: URL?
-        if let previewImageData, !previewImageData.isEmpty {
+        let resolvedPreviewData = previewImageData ?? (ZipExtractor.isZipData(data) ? ZipExtractor.extractPreviewImage(from: data) : nil)
+        if let resolvedPreviewData, !resolvedPreviewData.isEmpty {
             let pURL = previewURL(forMD5: baseFile.md5Hex)
-            try? previewImageData.write(to: pURL, options: [.atomic])
+            try? resolvedPreviewData.write(to: pURL, options: [.atomic])
             if FileManager.default.fileExists(atPath: pURL.path) {
                 savedPreviewURL = pURL
             }

@@ -152,6 +152,39 @@ enum ZipExtractor {
         return (extracted, innerName.isEmpty ? "resource.bin" : innerName)
     }
 
+    /// Extracts an embedded preview image (.png / .jpg / .jpeg / .webp) from a watchface ZIP if present.
+    static func extractPreviewImage(from zipData: Data) -> Data? {
+        guard isZipData(zipData) else { return nil }
+        let entries = listEntries(in: zipData)
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp"]
+        let candidates = entries.filter { entry in
+            guard !entry.name.hasSuffix("/") else { return false }
+            let lower = entry.name.lowercased()
+            if lower.contains("__macosx/") { return false }
+            let fileName = (lower as NSString).lastPathComponent
+            if fileName.hasPrefix("._") { return false }
+            let ext = (fileName as NSString).pathExtension
+            return imageExts.contains(ext)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let keywords = ["preview", "icon", "thumb", "cover"]
+        let primary = candidates.first { entry in
+            let fileName = (entry.name.lowercased() as NSString).lastPathComponent
+            return keywords.contains(where: { fileName.contains($0) }) && !fileName.contains("aod")
+        }
+        let secondary = candidates.first { entry in
+            let fileName = (entry.name.lowercased() as NSString).lastPathComponent
+            return keywords.contains(where: { fileName.contains($0) })
+        }
+        let target = primary ?? secondary ?? candidates.max { $0.uncompressedSize < $1.uncompressedSize }
+
+        guard let entry = target, let extracted = extractEntry(entry, from: zipData), !extracted.isEmpty else {
+            return nil
+        }
+        return extracted
+    }
+
     private static func readUInt16LE(_ bytes: [UInt8], at offset: Int) -> UInt16 {
         UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
     }

@@ -397,35 +397,15 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("→ Mass Prepare (22/0)")
             try await sendCommand(massPrepare, encrypted: true, on: peripheral, to: txChar)
 
-            var massReply = try await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8)
-            guard var ack = massReply.message(24)?.message(2) else {
+            let massReply = try await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8)
+            guard let ack = massReply.message(24)?.message(2) else {
                 throw NSError(domain: "Mass", code: -1, userInfo: [NSLocalizedDescriptionKey: "22/0 응답 형식이 예상과 다릅니다."])
             }
-            var massStatus = ack.varints[2] ?? 0
-            var massComp = ack.varints[3] ?? 0
-            var massResume = ack.varints[4] ?? 0
-            var massMaxLen = ack.varints[5] ?? 0
+            let massStatus = ack.varints[2] ?? 0
+            let massComp = ack.varints[3] ?? 0
+            let massResume = ack.varints[4] ?? 0
+            let massMaxLen = ack.varints[5] ?? 0
             log("← 22/0 응답 필드: status=\(massStatus), comp=\(massComp), resume=\(massResume), maxLen=\(massMaxLen)")
-
-            // Auto-cancel stale incomplete cache (22/1) and retry 22/0 cleanly from 0
-            if massStatus == 0 && massResume > 0 {
-                log("미완료 임시 캐시(resume=\(massResume)B) 감지 — 22/1 취소 후 처음부터 재시도")
-                let cancelReq = WearPacketBuilder.buildMassControlCancelRequest(dataType: 16, md5: targetFile.md5Bytes)
-                try await sendCommand(cancelReq, encrypted: true, on: peripheral, to: txChar)
-                try await Task.sleep(nanoseconds: 350_000_000)
-
-                try await sendCommand(massPrepare, encrypted: true, on: peripheral, to: txChar)
-                if let retryReply = try? await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8),
-                   let retryAck = retryReply.message(24)?.message(2) {
-                    massReply = retryReply
-                    ack = retryAck
-                    massStatus = retryAck.varints[2] ?? 0
-                    massComp = retryAck.varints[3] ?? 0
-                    massResume = retryAck.varints[4] ?? 0
-                    massMaxLen = retryAck.varints[5] ?? 0
-                    log("← 22/0 재요청 결과: status=\(massStatus), comp=\(massComp), resume=\(massResume), maxLen=\(massMaxLen)")
-                }
-            }
 
             guard massStatus == 0 else {
                 let reason = Self.describePrepareCode(massStatus)
@@ -438,28 +418,26 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("← 22/0 승인 (MTU limit=\(limitCandidate), slice=\(sliceSize)B)")
 
             // Step 5: Build Mass Envelope & send slices with sliding window ACK
-            let envelope = WearPacketBuilder.buildMassEnvelope(fileData: targetFile.data, md5: targetFile.md5Bytes)
+            let payloadData: Data
+            if massResume > 0 && Int(massResume) < targetFile.data.count {
+                payloadData = targetFile.data.subdata(in: Int(massResume)..<targetFile.data.count)
+            } else {
+                payloadData = targetFile.data
+            }
+            let envelope = WearPacketBuilder.buildMassEnvelope(fileData: payloadData, md5: targetFile.md5Bytes)
             let totalSlices = (envelope.count + sliceSize - 1) / sliceSize
-            log("데이터 전송 시작: 총 \(totalSlices) 슬라이스 (\(envelope.count)B)")
+            if massResume > 0 && Int(massResume) < targetFile.data.count {
+                log("이어받기 전송: \(massResume)B 이후 남은 \(payloadData.count)B (총 \(totalSlices) 슬라이스, 슬라이스 1부터)")
+            } else {
+                log("데이터 전송 시작: 총 \(totalSlices) 슬라이스 (\(envelope.count)B)")
+            }
 
             pendingUploadSeqs.removeAll()
             ackedUploadSlices = 0
             nackResendSeqs.removeAll()
             var nextSliceIndex = 0
-            if massResume > 0 {
-                let resumeEnvelopeOffset = 22 + Int(massResume)
-                if resumeEnvelopeOffset < envelope.count {
-                    let startSlice = resumeEnvelopeOffset / sliceSize
-                    if startSlice > 0 && startSlice < totalSlices {
-                        nextSliceIndex = startSlice
-                        ackedUploadSlices = startSlice
-                        uploadProgress = Double(ackedUploadSlices) / Double(totalSlices)
-                        log("이어받기(resume=\(massResume)B) — 슬라이스 \(nextSliceIndex + 1)/\(totalSlices)부터 전송 재개")
-                    }
-                }
-            }
             var nackRetries = 0
-            var lastLoggedSlice = ackedUploadSlices
+            var lastLoggedSlice = 0
 
             while ackedUploadSlices < totalSlices {
                 if isUploadingCanceled || Task.isCancelled {
