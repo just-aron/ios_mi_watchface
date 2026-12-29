@@ -70,6 +70,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     // Async waiters
     private var sessionConfigContinuation: CheckedContinuation<Void, Error>?
     private var commandContinuation: CheckedContinuation<PBMessage, Error>?
+    private var expectedCommandFilter: (type: UInt64, subtype: UInt64)?
     private var pendingUploadSeqs: [UInt8] = []
     private var ackWaiter: CheckedContinuation<Void, Error>?
     private var installResultContinuation: CheckedContinuation<UInt64, Error>?
@@ -250,7 +251,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         log("→ Auth 1/2 (getNonce, \(nonceCmd.count)B)")
         try await sendCommand(nonceCmd, encrypted: false, on: peripheral, to: txChar)
 
-        let nonceReply = try await waitForCommand(timeoutSeconds: 8)
+        let nonceReply = try await waitForCommand(expectedType: 1, expectedSubtype: 26, timeoutSeconds: 8)
         guard let deviceVerify = nonceReply.message(3)?.message(31),
               let watchNonce = deviceVerify.blobs[1],
               let watchHmac = deviceVerify.blobs[2] else {
@@ -274,7 +275,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         log("→ Auth 2/2 (appConfirm, \(confirm.command.count)B)")
         try await sendCommand(confirm.command, encrypted: false, on: peripheral, to: txChar)
 
-        if let authReply = try? await waitForCommand(timeoutSeconds: 8) {
+        if let authReply = try? await waitForCommand(expectedType: 1, expectedSubtype: 27, timeoutSeconds: 8) {
             let status = authReply.varints[100] ?? 0
             log("← Auth 2/2 응답 (type=\(authReply.varints[1] ?? 0), sub=\(authReply.varints[2] ?? 0), status=\(status))")
         } else {
@@ -335,7 +336,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("→ WatchFace Prepare (4/4)")
             try await sendCommand(wfPrepare, encrypted: true, on: peripheral, to: txChar)
 
-            let wfReply = try await waitForCommand(timeoutSeconds: 8)
+            let wfReply = try await waitForCommand(expectedType: 4, expectedSubtype: 4, timeoutSeconds: 8)
             var sizeHint: UInt64 = 0
             let faceMsg = wfReply.message(6)
             let faceReply = faceMsg?.message(9)
@@ -358,7 +359,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("→ Mass Prepare (22/0)")
             try await sendCommand(massPrepare, encrypted: true, on: peripheral, to: txChar)
 
-            let massReply = try await waitForCommand(timeoutSeconds: 8)
+            let massReply = try await waitForCommand(expectedType: 22, expectedSubtype: 0, timeoutSeconds: 8)
             guard let ack = massReply.message(24)?.message(2) else {
                 throw NSError(domain: "Mass", code: -1, userInfo: [NSLocalizedDescriptionKey: "22/0 응답 형식이 예상과 다릅니다."])
             }
@@ -512,20 +513,27 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         }
     }
 
-    private func waitForCommand(timeoutSeconds: Double) async throws -> PBMessage {
+    private func waitForCommand(
+        expectedType: UInt64,
+        expectedSubtype: UInt64,
+        timeoutSeconds: Double
+    ) async throws -> PBMessage {
+        expectedCommandFilter = nil
         commandContinuation?.resume(throwing: CancellationError())
         commandContinuation = nil
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PBMessage, Error>) in
+            self.expectedCommandFilter = (expectedType, expectedSubtype)
             self.commandContinuation = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 guard let self, let cont = self.commandContinuation else { return }
+                self.expectedCommandFilter = nil
                 self.commandContinuation = nil
                 cont.resume(throwing: NSError(
                     domain: "BLE",
                     code: -408,
-                    userInfo: [NSLocalizedDescriptionKey: "워치 응답 시간 초과 (\(Int(timeoutSeconds))초)"]
+                    userInfo: [NSLocalizedDescriptionKey: "워치 응답 시간 초과 (\(Int(timeoutSeconds))초, 대기 CMD \(expectedType)/\(expectedSubtype))"]
                 ))
             }
         }
@@ -571,7 +579,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
     private func cancelAllWaiters(with error: Error) {
         if let c = sessionConfigContinuation { sessionConfigContinuation = nil; c.resume(throwing: error) }
-        if let c = commandContinuation { commandContinuation = nil; c.resume(throwing: error) }
+        if let c = commandContinuation { expectedCommandFilter = nil; commandContinuation = nil; c.resume(throwing: error) }
         if let c = ackWaiter { ackWaiter = nil; c.resume(throwing: error) }
         if let c = installResultContinuation { installResultContinuation = nil; c.resume(throwing: error) }
     }
@@ -868,7 +876,9 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             }
 
             guard let msg = PBMessage(body) else {
-                log("RX 비-Protobuf 패킷 (ch=\(channel), op=\(opcode), \(body.count)B)")
+                if channel != 7 {
+                    log("RX 비-Protobuf 패킷 (ch=\(channel), op=\(opcode), \(body.count)B)")
+                }
                 return
             }
 
@@ -894,6 +904,11 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             }
 
             if let cont = commandContinuation {
+                if let filter = expectedCommandFilter,
+                   filter.type != msgType || filter.subtype != msgSub {
+                    return
+                }
+                expectedCommandFilter = nil
                 commandContinuation = nil
                 cont.resume(returning: msg)
             }
