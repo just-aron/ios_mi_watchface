@@ -28,14 +28,14 @@ enum BLEConnectionState: String {
 @MainActor
 final class XiaomiBLEManager: NSObject, ObservableObject {
     // Xiaomi BLE V2 (Redmi Watch 6): S=FE95, 0050 [R], 005E [WnR,N] (RX), 005F [WnR,N] (TX)
-    static let serviceFE95 = CBUUID(string: "FE95")
-    static let charV2Info = CBUUID(string: "0050")
-    static let charV2Notify = CBUUID(string: "005E")
-    static let charV2Write = CBUUID(string: "005F")
+    nonisolated static let serviceFE95 = CBUUID(string: "FE95")
+    nonisolated static let charV2Info = CBUUID(string: "0050")
+    nonisolated static let charV2Notify = CBUUID(string: "005E")
+    nonisolated static let charV2Write = CBUUID(string: "005F")
     // Older BLE V1 compatibility
-    static let charNotify = CBUUID(string: "0051")
-    static let charWrite = CBUUID(string: "0052")
-    static let charMassWrite = CBUUID(string: "0053")
+    nonisolated static let charNotify = CBUUID(string: "0051")
+    nonisolated static let charWrite = CBUUID(string: "0052")
+    nonisolated static let charMassWrite = CBUUID(string: "0053")
 
     @Published var bluetoothStateText: String = "초기화 중"
     @Published var connectionState: BLEConnectionState = .idle
@@ -365,7 +365,8 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             guard massStatus == 0 else {
                 throw NSError(domain: "Mass", code: Int(massStatus), userInfo: [NSLocalizedDescriptionKey: "워치가 22/0 대용량 전송을 거부했습니다 (코드: \(massStatus))"])
             }
-            let limitCandidate = [ack.varints[5] ?? 0, sizeHint, 4096].first(where: { $0 != 0 }) ?? 4096
+            let candidates: [UInt64] = [ack.varints[5] ?? 0, sizeHint, 4096]
+            let limitCandidate: UInt64 = candidates.first(where: { $0 != 0 }) ?? 4096
             let clampedLimit = max(32, min(Int(limitCandidate), 4096))
             let sliceSize = clampedLimit - 6
             log("← 22/0 승인 (MTU limit=\(limitCandidate), slice=\(sliceSize)B)")
