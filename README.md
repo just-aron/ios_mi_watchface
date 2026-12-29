@@ -30,11 +30,3 @@
 * **연결 자체**: 레드미워치 6는 BLE를 지원하므로 외부 앱이 `CoreBluetooth`로 기기를 검색·연결하고 GATT 서비스를 읽는 것 자체는 가능합니다.
 * **인증/명령 통신**: 다만 **아무 앱이나 자유롭게 명령을 보낼 수 있는 개방형은 아니며**, 공식 Mi Fitness 앱으로 페어링할 때 발급되는 **16바이트 `AuthKey` 암호화 세션**을 통과해야 합니다.
 * **공식 앱과의 공존**: Mi Fitness가 백그라운드에서 BLE 세션을 점유하면 충돌할 수 있어, 전송 시에는 Mi Fitness를 잠시 종료하는 것이 안정적입니다.
-
----
-
-## GitHub Actions로 `.ipa` 빌드 및 설치
-
-1. 이 폴더(`redmi-watch-ble-uploader`)의 내용을 GitHub 저장소에 push합니다.
-2. **Actions → Build iOS IPA** 실행 후 Artifacts에서 `RedmiFaceUploader.ipa`를 다운로드합니다.
-3. **Feather / ESign / Sideloadly** 등으로 인증서 서명 후 아이폰에 설치합니다.
