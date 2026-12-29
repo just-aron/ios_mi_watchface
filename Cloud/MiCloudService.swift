@@ -374,7 +374,7 @@ final class MiCloudService: ObservableObject {
             return
         }
 
-        let plainDataJSON = "{}"
+        let plainDataJSON = "{\"page_size\":50}"
         let rc4HashPlain = MiCloudRC4.generateSignature(
             method: "POST",
             path: sourceListPath,
