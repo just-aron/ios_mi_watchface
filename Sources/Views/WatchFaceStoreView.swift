@@ -97,12 +97,10 @@ struct WatchFaceStoreView: View {
             .task {
                 await store.loadCatalogIfNeeded()
             }
-            .fileImporter(
-                isPresented: $isImporterPresented,
-                allowedContentTypes: [.item, .data],
-                allowsMultipleSelection: false
-            ) { result in
-                handleImport(result)
+            .sheet(isPresented: $isImporterPresented) {
+                DocumentPickerSheet { url in
+                    handlePickedURL(url)
+                }
             }
             .sheet(isPresented: $showWatchPicker) {
                 WatchModelPickerSheet(
@@ -435,9 +433,8 @@ struct WatchFaceStoreView: View {
         }
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) {
+    private func handlePickedURL(_ url: URL) {
         do {
-            guard let url = try result.get().first else { return }
             let file = try library.importFile(from: url)
             showToast("가져오기 완료: \(file.fileName)")
             ble.log("파일 가져오기 완료: \(file.fileName) (\(file.sizeBytes)B)")
@@ -706,6 +703,45 @@ private struct WatchFaceDetailSheet: View {
             return AnyShape(Circle())
         } else {
             return AnyShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        }
+    }
+}
+
+// MARK: - Native UIDocumentPicker Sheet
+
+private struct DocumentPickerSheet: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        var types: [UTType] = [.item, .data, .content, .archive, .zip]
+        for ext in ["bin", "face", "rpk", "mwz", "zip"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.append(ut)
+            }
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+
+        init(onPick: @escaping (URL) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let first = urls.first {
+                onPick(first)
+            }
         }
     }
 }
