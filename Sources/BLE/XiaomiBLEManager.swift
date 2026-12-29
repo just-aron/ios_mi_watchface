@@ -72,11 +72,14 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     private var commandContinuation: CheckedContinuation<PBMessage, Error>?
     private var expectedCommandFilter: (type: UInt64, subtype: UInt64)?
     private var pendingUploadSeqs: [UInt8] = []
+    private var ackedUploadSlices: Int = 0
+    private var nackResendSeqs: [UInt8] = []
     private var ackWaiter: CheckedContinuation<Void, Error>?
+    private var writeReadyContinuation: CheckedContinuation<Void, Error>?
     private var installResultContinuation: CheckedContinuation<UInt64, Error>?
     private var currentInstallWatchFaceID: String?
 
-    private let uploadWindow = 4
+    private let uploadWindow = 2
     private let maxLogEntries = 300
     private let logFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -216,6 +219,8 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         txSeq = 0
         sentFrames.removeAll()
         pendingUploadSeqs.removeAll()
+        ackedUploadSlices = 0
+        nackResendSeqs.removeAll()
         sessionKeys = nil
         sessionConfigured = false
         isAuthenticated = false
@@ -384,14 +389,33 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             log("데이터 전송 시작: 총 \(totalSlices) 슬라이스 (\(envelope.count)B)")
 
             pendingUploadSeqs.removeAll()
+            ackedUploadSlices = 0
+            nackResendSeqs.removeAll()
             var nextSliceIndex = 0
-            var confirmedSlices = 0
+            var nackRetries = 0
+            var lastLoggedSlice = 0
 
-            while confirmedSlices < totalSlices {
+            while ackedUploadSlices < totalSlices {
                 if isUploadingCanceled || Task.isCancelled {
                     log("전송이 취소되었습니다.")
                     connectionState = .authenticated
                     return
+                }
+
+                // Handle any queued NACK retransmissions sequentially via writeRawFrame
+                if !nackResendSeqs.isEmpty {
+                    let toResend = nackResendSeqs
+                    nackResendSeqs.removeAll()
+                    nackRetries += 1
+                    guard nackRetries <= 8 else {
+                        throw NSError(domain: "BLE", code: -500, userInfo: [NSLocalizedDescriptionKey: "재전송 횟수 초과 (NACK 반복)"])
+                    }
+                    log("↺ NACK 재전송 실행 (\(toResend.count)건, 시도 \(nackRetries)/8)")
+                    for s in toResend {
+                        if let frame = sentFrames[s] {
+                            try await writeRawFrame(frame, to: txChar, on: peripheral)
+                        }
+                    }
                 }
 
                 // Fill window up to `uploadWindow`
@@ -413,14 +437,12 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
                     try await writeRawFrame(frame, to: txChar, on: peripheral)
                 }
 
-                if !pendingUploadSeqs.isEmpty {
-                    let beforeCount = pendingUploadSeqs.count
-                    try await waitForAckProgress(timeoutSeconds: 8)
-                    let acked = max(0, beforeCount - pendingUploadSeqs.count)
-                    confirmedSlices += acked
-                    uploadProgress = min(1.0, Double(confirmedSlices) / Double(totalSlices))
-                    if confirmedSlices == totalSlices || confirmedSlices % 20 == 0 {
-                        log("전송 진행: \(confirmedSlices)/\(totalSlices) (\(Int(uploadProgress * 100))%)")
+                if !pendingUploadSeqs.isEmpty && nackResendSeqs.isEmpty {
+                    try await waitForAckProgress(timeoutSeconds: 10)
+                    uploadProgress = min(1.0, Double(ackedUploadSlices) / Double(totalSlices))
+                    if ackedUploadSlices == totalSlices || ackedUploadSlices - lastLoggedSlice >= 10 {
+                        lastLoggedSlice = ackedUploadSlices
+                        log("전송 진행: \(ackedUploadSlices)/\(totalSlices) (\(Int(uploadProgress * 100))%)")
                     }
                 }
             }
@@ -481,12 +503,35 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
         var offset = 0
         while offset < frame.count {
+            if isUploadingCanceled || Task.isCancelled {
+                throw CancellationError()
+            }
+            if writeType == .withoutResponse {
+                try await waitForWriteReady(on: peripheral)
+            }
             let end = min(offset + maxLen, frame.count)
             let chunk = frame.subdata(in: offset..<end)
             peripheral.writeValue(chunk, for: characteristic, type: writeType)
             offset = end
-            if offset < frame.count {
-                try await Task.sleep(nanoseconds: 6_000_000)
+        }
+    }
+
+    private func waitForWriteReady(on peripheral: CBPeripheral, timeoutSeconds: Double = 5) async throws {
+        if peripheral.canSendWriteWithoutResponse { return }
+        writeReadyContinuation?.resume(throwing: CancellationError())
+        writeReadyContinuation = nil
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.writeReadyContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard let self, let cont = self.writeReadyContinuation else { return }
+                self.writeReadyContinuation = nil
+                cont.resume(throwing: NSError(
+                    domain: "BLE",
+                    code: -408,
+                    userInfo: [NSLocalizedDescriptionKey: "BLE 쓰기 버퍼 대기 시간 초과"]
+                ))
             }
         }
     }
@@ -581,6 +626,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         if let c = sessionConfigContinuation { sessionConfigContinuation = nil; c.resume(throwing: error) }
         if let c = commandContinuation { expectedCommandFilter = nil; commandContinuation = nil; c.resume(throwing: error) }
         if let c = ackWaiter { ackWaiter = nil; c.resume(throwing: error) }
+        if let c = writeReadyContinuation { writeReadyContinuation = nil; c.resume(throwing: error) }
         if let c = installResultContinuation { installResultContinuation = nil; c.resume(throwing: error) }
     }
 
@@ -835,7 +881,9 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
 
         case MiFrame.kindAck:
             if let idx = pendingUploadSeqs.firstIndex(of: packet.seq) {
-                pendingUploadSeqs.removeFirst(idx + 1)
+                let count = idx + 1
+                pendingUploadSeqs.removeFirst(count)
+                ackedUploadSlices += count
                 if let cont = ackWaiter {
                     ackWaiter = nil
                     cont.resume()
@@ -843,14 +891,19 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
             }
 
         case MiFrame.kindNack:
-            let resend = MiFrame.resendSeqs(next: txSeq, nack: packet.seq)
-            log("← NACK seq=\(packet.seq), 재전송 \(resend.count)건")
-            if let txChar = writeCharacteristic {
-                for s in resend {
-                    if let frame = sentFrames[s] {
-                        peripheral.writeValue(frame, for: txChar, type: txChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse)
+            let resend = pendingUploadSeqs.isEmpty
+                ? MiFrame.resendSeqs(next: txSeq, nack: packet.seq)
+                : {
+                    if let idx = pendingUploadSeqs.firstIndex(of: packet.seq) {
+                        return Array(pendingUploadSeqs[idx...])
                     }
-                }
+                    return pendingUploadSeqs
+                }()
+            log("← NACK seq=\(packet.seq), 재전송 예약 \(resend.count)건")
+            nackResendSeqs = resend
+            if let cont = ackWaiter {
+                ackWaiter = nil
+                cont.resume()
             }
 
         case MiFrame.kindData:
@@ -915,6 +968,15 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
 
         default:
             break
+        }
+    }
+
+    nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        Task { @MainActor in
+            if let cont = writeReadyContinuation {
+                writeReadyContinuation = nil
+                cont.resume()
+            }
         }
     }
 
