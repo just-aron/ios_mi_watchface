@@ -1,5 +1,83 @@
 import Foundation
 
+// MARK: - Xiaomi BLE V2 Frame Transport (FE95 / RX 005E / TX 005F)
+
+enum MiFrame {
+    static let kindNack: UInt8 = 0
+    static let kindAck: UInt8 = 1
+    static let kindSessionConfig: UInt8 = 2
+    static let kindData: UInt8 = 3
+
+    struct Packet {
+        let kind: UInt8
+        let seq: UInt8
+        let payload: Data
+    }
+
+    /// START_SESSION_REQUEST: opcode 1, TLVs version 01.00.00, max frame 0xFC00,
+    /// TX window 32, send timeout 10000 ms.
+    static let startSessionPayload = Data([
+        0x01,
+        0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
+        0x02, 0x02, 0x00, 0x00, 0xFC,
+        0x03, 0x02, 0x00, 0x20, 0x00,
+        0x04, 0x02, 0x00, 0x10, 0x27
+    ])
+
+    static let txWindow: UInt8 = 32
+
+    static func resendSeqs(next: UInt8, nack: UInt8) -> [UInt8] {
+        let pending = next &- nack
+        guard pending > 0, pending <= txWindow else { return [] }
+        return (0..<pending).map { nack &+ $0 }
+    }
+
+    /// a5 a5 | kind | seq | len (u16 LE) | crc16-ARC (u16 LE) | payload
+    static func encode(kind: UInt8, seq: UInt8, payload: Data) -> Data {
+        let len = UInt16(payload.count)
+        let crc = XiaomiCrypto.crc16ARC(payload)
+        var out = Data([0xA5, 0xA5, kind & 0x0F, seq])
+        out.append(contentsOf: [
+            UInt8(len & 0xFF), UInt8(len >> 8),
+            UInt8(crc & 0xFF), UInt8(crc >> 8)
+        ])
+        out.append(payload)
+        return out
+    }
+
+    /// Removes every complete frame from the front of `buffer`.
+    static func drain(_ buffer: inout [UInt8]) -> [Packet] {
+        var packets: [Packet] = []
+        while buffer.count >= 2 {
+            guard buffer[0] == 0xA5, buffer[1] == 0xA5 else {
+                if let next = buffer.dropFirst().firstIndex(of: 0xA5) {
+                    buffer.removeFirst(next)
+                } else {
+                    buffer.removeAll()
+                }
+                continue
+            }
+            guard buffer.count >= 3 else { break }
+            guard (buffer[2] & 0x0F) <= kindData else {
+                buffer.removeFirst()
+                continue
+            }
+            guard buffer.count >= 8 else { break }
+            let len = Int(buffer[4]) | (Int(buffer[5]) << 8)
+            guard buffer.count >= 8 + len else { break }
+            let crc = UInt16(buffer[6]) | (UInt16(buffer[7]) << 8)
+            let payload = Data(buffer[8..<(8 + len)])
+            let kind = buffer[2] & 0x0F
+            let seq = buffer[3]
+            buffer.removeFirst(8 + len)
+            if XiaomiCrypto.crc16ARC(payload) == crc {
+                packets.append(Packet(kind: kind, seq: seq, payload: payload))
+            }
+        }
+        return packets
+    }
+}
+
 // MARK: - Minimal Pure-Swift Protobuf Encoder / Decoder
 
 struct ProtobufWriter {
@@ -7,35 +85,24 @@ struct ProtobufWriter {
 
     mutating func writeVarint(_ value: UInt64) {
         var v = value
-        while true {
-            var byte = UInt8(v & 0x7F)
+        while v >= 0x80 {
+            data.append(UInt8(v & 0x7F) | 0x80)
             v >>= 7
-            if v != 0 {
-                byte |= 0x80
-            }
-            data.append(byte)
-            if v == 0 { break }
         }
+        data.append(UInt8(v))
     }
 
     mutating func writeTag(fieldNumber: Int, wireType: UInt64) {
         writeVarint(UInt64(fieldNumber << 3) | wireType)
     }
 
+    mutating func writeVarintField(_ fieldNumber: Int, _ value: UInt64) {
+        writeTag(fieldNumber: fieldNumber, wireType: 0)
+        writeVarint(value)
+    }
+
     mutating func writeUInt32(fieldNumber: Int, value: UInt32) {
-        writeTag(fieldNumber: fieldNumber, wireType: 0)
-        writeVarint(UInt64(value))
-    }
-
-    mutating func writeInt64(fieldNumber: Int, value: Int64) {
-        writeTag(fieldNumber: fieldNumber, wireType: 0)
-        writeVarint(UInt64(bitPattern: value))
-    }
-
-    mutating func writeFixed32(fieldNumber: Int, value: UInt32) {
-        writeTag(fieldNumber: fieldNumber, wireType: 5)
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        writeVarintField(fieldNumber, UInt64(value))
     }
 
     mutating func writeBytes(fieldNumber: Int, value: Data) {
@@ -55,212 +122,247 @@ struct ProtobufWriter {
     }
 }
 
-enum ProtobufWireValue {
-    case varint(UInt64)
-    case fixed64(UInt64)
-    case lengthDelimited(Data)
-    case fixed32(UInt32)
-}
+struct PBMessage {
+    private(set) var varints: [Int: UInt64] = [:]
+    private(set) var blobs: [Int: Data] = [:]
 
-struct ProtobufField {
-    let number: Int
-    let wireType: Int
-    let value: ProtobufWireValue
-}
+    init?(_ data: Data) {
+        let b = [UInt8](data)
+        var i = 0
 
-struct ProtobufReader {
-    private let bytes: [UInt8]
-    private var offset: Int = 0
+        func readVarint() -> UInt64? {
+            var result: UInt64 = 0
+            var shift: UInt64 = 0
+            while i < b.count, shift < 64 {
+                let x = b[i]
+                i += 1
+                result |= UInt64(x & 0x7F) << shift
+                if (x & 0x80) == 0 { return result }
+                shift += 7
+            }
+            return nil
+        }
 
-    init(data: Data) {
-        self.bytes = [UInt8](data)
-    }
-
-    mutating func readAllFields() -> [ProtobufField] {
-        var fields: [ProtobufField] = []
-        while offset < bytes.count {
-            guard let tag = readVarint() else { break }
-            let fieldNumber = Int(tag >> 3)
-            let wireType = Int(tag & 0x07)
-            guard fieldNumber > 0 else { break }
-
-            switch wireType {
+        while i < b.count {
+            guard let key = readVarint() else { return nil }
+            let field = Int(key >> 3)
+            guard field > 0 else { return nil }
+            switch key & 7 {
             case 0:
-                guard let v = readVarint() else { return fields }
-                fields.append(ProtobufField(number: fieldNumber, wireType: wireType, value: .varint(v)))
+                guard let v = readVarint() else { return nil }
+                varints[field] = v
             case 1:
-                guard offset + 8 <= bytes.count else { return fields }
-                var v: UInt64 = 0
-                for i in 0..<8 {
-                    v |= UInt64(bytes[offset + i]) << (i * 8)
-                }
-                offset += 8
-                fields.append(ProtobufField(number: fieldNumber, wireType: wireType, value: .fixed64(v)))
+                guard b.count - i >= 8 else { return nil }
+                i += 8
             case 2:
-                guard let len = readVarint(),
-                      len <= UInt64(bytes.count - offset) else { return fields }
-                let end = offset + Int(len)
-                let slice = Data(bytes[offset..<end])
-                offset = end
-                fields.append(ProtobufField(number: fieldNumber, wireType: wireType, value: .lengthDelimited(slice)))
+                guard let n = readVarint(), n <= UInt64(b.count - i) else { return nil }
+                blobs[field] = Data(b[i..<(i + Int(n))])
+                i += Int(n)
             case 5:
-                guard offset + 4 <= bytes.count else { return fields }
-                var v: UInt32 = 0
-                for i in 0..<4 {
-                    v |= UInt32(bytes[offset + i]) << (i * 8)
-                }
-                offset += 4
-                fields.append(ProtobufField(number: fieldNumber, wireType: wireType, value: .fixed32(v)))
+                guard b.count - i >= 4 else { return nil }
+                i += 4
             default:
-                return fields
+                return nil
             }
         }
-        return fields
     }
 
-    private mutating func readVarint() -> UInt64? {
-        var result: UInt64 = 0
-        var shift: UInt64 = 0
-        while offset < bytes.count {
-            let byte = bytes[offset]
-            offset += 1
-            result |= UInt64(byte & 0x7F) << shift
-            if (byte & 0x80) == 0 {
-                return result
-            }
-            shift += 7
-            if shift >= 64 { return nil }
-        }
-        return nil
-    }
-
-    /// Recursively searches for the first length-delimited field matching `expectedLength`.
-    static func findBytes(in data: Data, expectedLength: Int, depth: Int = 0) -> Data? {
-        guard depth < 4 else { return nil }
-        var reader = ProtobufReader(data: data)
-        for field in reader.readAllFields() {
-            if case .lengthDelimited(let payload) = field.value {
-                if payload.count == expectedLength {
-                    return payload
-                }
-                if let nested = findBytes(in: payload, expectedLength: expectedLength, depth: depth + 1) {
-                    return nested
-                }
-            }
-        }
-        return nil
+    func message(_ field: Int) -> PBMessage? {
+        blobs[field].flatMap(PBMessage.init)
     }
 }
 
-// MARK: - Xiaomi WearPacket Envelope Builder
+// MARK: - WatchFace Binary Metadata Parser
 
-/// Xiaomi Wear (Mi Fitness / HyperOS Vela) Protobuf Packet Envelope
-/// Reference structure:
-///   WearPacket {
-///     uint32 type = 1; // 1: ACCOUNT, 2: SYSTEM, 8: WATCH_FACE, ...
-///     uint32 id   = 2; // command id
-///     oneof payload { ... }
-///   }
+enum WatchFaceBinaryParser {
+    static func extractMetadata(from file: WatchFaceFile) -> (id: String, version: UInt64) {
+        let bytes = [UInt8](file.data)
+
+        // Version (bytes 4..<8 little-endian uint32 in Xiaomi watchface header)
+        var version: UInt64 = 1
+        if bytes.count >= 8 {
+            let v = UInt32(bytes[4])
+                | (UInt32(bytes[5]) << 8)
+                | (UInt32(bytes[6]) << 16)
+                | (UInt32(bytes[7]) << 24)
+            if v > 0 {
+                version = UInt64(v)
+            }
+        }
+
+        // Watchface ID: try ASCII digits at offset 40..<64 first
+        if bytes.count >= 45 {
+            let end = min(bytes.count, 64)
+            var digits: [UInt8] = []
+            for idx in 40..<end {
+                let c = bytes[idx]
+                if c >= 0x30 && c <= 0x39 {
+                    digits.append(c)
+                } else {
+                    break
+                }
+            }
+            if digits.count >= 5, let idStr = String(bytes: digits, encoding: .ascii) {
+                return (idStr, version)
+            }
+        }
+
+        // Fallback: leading digits from filename (e.g. "565700114_watchface_xxx.bin")
+        let prefixDigits = file.fileName.prefix { $0.isNumber }
+        if prefixDigits.count >= 5 {
+            return (String(prefixDigits), version)
+        }
+
+        // Last resort: first 9 chars of MD5
+        return (String(file.md5Hex.prefix(9)), version)
+    }
+}
+
+// MARK: - Verified Xiaomi BLE V2 Protobuf Command Builder
+
 enum WearPacketBuilder {
-    enum PacketType: UInt32 {
-        case account = 1
-        case system = 2
-        case watchFace = 8
-        case mass = 12
-    }
+    static let typeAuth: UInt64 = 1
+    static let subtypeNonce: UInt64 = 26
+    static let subtypeAuthConfirm: UInt64 = 27
 
-    enum AccountCommand: UInt32 {
-        case verifyDeviceKey = 1
-        case getNonce = 26
-        case authConfirm = 27
-    }
+    static let typeWatchFace: UInt64 = 4
+    static let subtypeWatchFacePrepare: UInt64 = 4
+    static let subtypeWatchFaceResult: UInt64 = 5
 
-    enum WatchFaceCommand: UInt32 {
-        case prepareInstall = 5
-    }
+    static let typeMass: UInt64 = 22
+    static let subtypeMassPrepare: UInt64 = 0
 
-    enum MassCommand: UInt32 {
-        case prepare = 1
-        case data = 2
-    }
-
+    /// Step 1: Command{1: 1, 2: 26, 3: Account{30: AppVerify{1: phoneNonce}}}
     static func buildGetNonceRequest(phoneNonce: Data) -> Data {
         var packet = ProtobufWriter()
-        packet.writeUInt32(fieldNumber: 1, value: PacketType.account.rawValue)
-        packet.writeUInt32(fieldNumber: 2, value: AccountCommand.getNonce.rawValue)
+        packet.writeVarintField(1, typeAuth)
+        packet.writeVarintField(2, subtypeNonce)
         packet.writeMessage(fieldNumber: 3) { account in
-            account.writeMessage(fieldNumber: 26) { nonceReq in
-                nonceReq.writeBytes(fieldNumber: 1, value: phoneNonce)
+            account.writeMessage(fieldNumber: 30) { verify in
+                verify.writeBytes(fieldNumber: 1, value: phoneNonce)
             }
         }
         return packet.data
     }
 
-    static func buildAuthConfirmRequest(hmac: Data) -> Data {
+    /// Step 3: derives session keys, verifies watch HMAC, and builds
+    /// Command{1: 1, 2: 27, 3: Account{32: AppConfirm{1: hmac, 2: ccm(CompanionDevice)}}}
+    static func buildAuthConfirmRequest(
+        authKey: Data,
+        phoneNonce: Data,
+        watchNonce: Data,
+        watchHmac: Data,
+        deviceName: String
+    ) throws -> (command: Data, keys: XiaomiSessionKeys) {
+        let keys = XiaomiCrypto.deriveSessionKeys(
+            authKey: authKey,
+            phoneNonce: phoneNonce,
+            watchNonce: watchNonce
+        )
+
+        var watchThenPhone = Data()
+        watchThenPhone.append(watchNonce)
+        watchThenPhone.append(phoneNonce)
+        let expectedWatchHmac = XiaomiCrypto.hmacSHA256(key: keys.decryptionKey, data: watchThenPhone)
+        guard expectedWatchHmac == watchHmac else {
+            throw NSError(
+                domain: "Auth",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: "AuthKey가 워치와 일치하지 않습니다(HMAC 불일치). 계정 탭에서 AuthKey를 다시 확인하세요."]
+            )
+        }
+
+        // CompanionDevice: device_type=iOS(1), device_name, app_capability=0xFFFFFFFF
+        var companion = ProtobufWriter()
+        companion.writeVarintField(1, 1)
+        companion.writeString(fieldNumber: 3, value: deviceName)
+        companion.writeVarintField(4, 0xFFFF_FFFF)
+
+        let ccmNonce = keys.encryptionIV + Data(count: 8)
+        let encryptedCompanion = try XiaomiCrypto.aes128CCMEncrypt(
+            key: keys.encryptionKey,
+            nonce: ccmNonce,
+            plaintext: companion.data,
+            aad: Data(),
+            tagLength: 4
+        )
+
+        var phoneThenWatch = Data()
+        phoneThenWatch.append(phoneNonce)
+        phoneThenWatch.append(watchNonce)
+        let appHmac = XiaomiCrypto.hmacSHA256(key: keys.encryptionKey, data: phoneThenWatch)
+
         var packet = ProtobufWriter()
-        packet.writeUInt32(fieldNumber: 1, value: PacketType.account.rawValue)
-        packet.writeUInt32(fieldNumber: 2, value: AccountCommand.authConfirm.rawValue)
+        packet.writeVarintField(1, typeAuth)
+        packet.writeVarintField(2, subtypeAuthConfirm)
         packet.writeMessage(fieldNumber: 3) { account in
-            account.writeMessage(fieldNumber: 27) { confirm in
-                confirm.writeBytes(fieldNumber: 1, value: hmac)
+            account.writeMessage(fieldNumber: 32) { confirm in
+                confirm.writeBytes(fieldNumber: 1, value: appHmac)
+                confirm.writeBytes(fieldNumber: 2, value: encryptedCompanion)
             }
         }
-        return packet.data
+        return (packet.data, keys)
     }
 
+    /// Command{1: 4, 2: 4, 6: Face{6: Prepare{1: watchFaceId, 2: size, 3: version}}}
     static func buildWatchFacePrepareRequest(
-        fileId: String,
+        watchFaceId: String,
         size: Int,
-        md5: Data
+        version: UInt64
     ) -> Data {
         var packet = ProtobufWriter()
-        packet.writeUInt32(fieldNumber: 1, value: PacketType.watchFace.rawValue)
-        packet.writeUInt32(fieldNumber: 2, value: WatchFaceCommand.prepareInstall.rawValue)
-        packet.writeMessage(fieldNumber: 10) { watchFace in
-            watchFace.writeMessage(fieldNumber: 5) { req in
-                req.writeString(fieldNumber: 1, value: fileId)
-                req.writeUInt32(fieldNumber: 2, value: UInt32(max(0, size)))
-                req.writeBytes(fieldNumber: 3, value: md5)
+        packet.writeVarintField(1, typeWatchFace)
+        packet.writeVarintField(2, subtypeWatchFacePrepare)
+        packet.writeMessage(fieldNumber: 6) { face in
+            face.writeMessage(fieldNumber: 6) { info in
+                info.writeString(fieldNumber: 1, value: watchFaceId)
+                info.writeVarintField(2, UInt64(max(0, size)))
+                info.writeVarintField(3, version)
             }
         }
         return packet.data
     }
 
+    /// Command{1: 22, 2: 0, 24: Mass{1: Prepare{1: dataType(16), 2: md5, 3: totalSize}}}
     static func buildMassPrepareRequest(
         dataType: UInt32 = 16,
-        dataId: Data,
-        totalSize: Int,
-        crc32: UInt32
+        md5: Data,
+        totalSize: Int
     ) -> Data {
         var packet = ProtobufWriter()
-        packet.writeUInt32(fieldNumber: 1, value: PacketType.mass.rawValue)
-        packet.writeUInt32(fieldNumber: 2, value: MassCommand.prepare.rawValue)
-        packet.writeMessage(fieldNumber: 14) { mass in
+        packet.writeVarintField(1, typeMass)
+        packet.writeVarintField(2, subtypeMassPrepare)
+        packet.writeMessage(fieldNumber: 24) { mass in
             mass.writeMessage(fieldNumber: 1) { req in
-                req.writeUInt32(fieldNumber: 1, value: dataType)
-                req.writeBytes(fieldNumber: 2, value: dataId)
-                req.writeUInt32(fieldNumber: 3, value: UInt32(max(0, totalSize)))
-                req.writeFixed32(fieldNumber: 4, value: crc32)
+                req.writeVarintField(1, UInt64(dataType))
+                req.writeBytes(fieldNumber: 2, value: md5)
+                req.writeVarintField(3, UInt64(max(0, totalSize)))
             }
         }
         return packet.data
     }
 
-    static func buildMassDataChunk(
-        segmentIndex: UInt32,
-        totalSegments: UInt32,
-        payload: Data
+    /// [0x00, 0x10] + md5 (16B) + size (u32 LE) + fileData + crc32 (u32 LE over all preceding bytes)
+    static func buildMassEnvelope(fileData: Data, md5: Data) -> Data {
+        var out = Data([0x00, 0x10])
+        out.append(md5)
+        withUnsafeBytes(of: UInt32(fileData.count).littleEndian) { out.append(contentsOf: $0) }
+        out.append(fileData)
+        let crc = XiaomiCrypto.crc32(out)
+        withUnsafeBytes(of: crc.littleEndian) { out.append(contentsOf: $0) }
+        return out
+    }
+
+    /// [0x02, 0x01] + totalSlices (u16 LE) + sliceIndex1Based (u16 LE) + chunk
+    static func buildMassSlicePayload(
+        totalSlices: UInt16,
+        sliceIndex1Based: UInt16,
+        chunk: Data
     ) -> Data {
-        var packet = ProtobufWriter()
-        packet.writeUInt32(fieldNumber: 1, value: PacketType.mass.rawValue)
-        packet.writeUInt32(fieldNumber: 2, value: MassCommand.data.rawValue)
-        packet.writeMessage(fieldNumber: 14) { mass in
-            mass.writeMessage(fieldNumber: 2) { chunk in
-                chunk.writeUInt32(fieldNumber: 1, value: segmentIndex)
-                chunk.writeUInt32(fieldNumber: 2, value: totalSegments)
-                chunk.writeBytes(fieldNumber: 3, value: payload)
-            }
-        }
-        return packet.data
+        var out = Data([0x02, 0x01])
+        withUnsafeBytes(of: totalSlices.littleEndian) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: sliceIndex1Based.littleEndian) { out.append(contentsOf: $0) }
+        out.append(chunk)
+        return out
     }
 }

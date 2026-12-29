@@ -104,6 +104,59 @@ enum XiaomiCrypto {
         return crc ^ 0xFFFFFFFF
     }
 
+    // MARK: - CRC16-ARC (BLE V2 Frame Checksum)
+
+    static func crc16ARC(_ data: Data) -> UInt16 {
+        var crc: UInt16 = 0
+        for byte in data {
+            crc ^= UInt16(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xA001 : (crc >> 1)
+            }
+        }
+        return crc
+    }
+
+    // MARK: - AES-128-CTR (BLE V2 Command Channel Cipher)
+
+    /// AES-128-CTR with the key reused as the initial big-endian counter block (restarts per message).
+    static func aes128CTR(key: Data, input: Data) throws -> Data {
+        guard key.count == kCCKeySizeAES128 else { throw XiaomiCryptoError.invalidKeyLength }
+        if input.isEmpty { return Data() }
+
+        var cryptor: CCCryptorRef?
+        let created = key.withUnsafeBytes { keyPtr in
+            CCCryptorCreateWithMode(
+                CCOperation(kCCEncrypt),
+                CCMode(kCCModeCTR),
+                CCAlgorithm(kCCAlgorithmAES),
+                CCPadding(ccNoPadding),
+                keyPtr.baseAddress,
+                keyPtr.baseAddress,
+                key.count,
+                nil,
+                0,
+                0,
+                CCModeOptions(kCCModeOptionCTR_BE),
+                &cryptor
+            )
+        }
+        guard created == kCCSuccess, let cryptorRef = cryptor else {
+            throw XiaomiCryptoError.aesFailure(created)
+        }
+        defer { CCCryptorRelease(cryptorRef) }
+
+        var out = [UInt8](repeating: 0, count: input.count)
+        var moved: size_t = 0
+        let status = input.withUnsafeBytes { inPtr in
+            CCCryptorUpdate(cryptorRef, inPtr.baseAddress, input.count, &out, out.count, &moved)
+        }
+        guard status == kCCSuccess else {
+            throw XiaomiCryptoError.aesFailure(status)
+        }
+        return Data(out[0..<moved])
+    }
+
     // MARK: - HMAC-SHA256 & HKDF
 
     static func hmacSHA256(key: Data, data: Data) -> Data {

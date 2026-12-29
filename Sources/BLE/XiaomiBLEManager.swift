@@ -27,13 +27,12 @@ enum BLEConnectionState: String {
 
 @MainActor
 final class XiaomiBLEManager: NSObject, ObservableObject {
-    // Known Xiaomi Mi Wear / HyperOS BLE UUIDs
-    // Redmi Watch 6 (BLE V2): S=FE95, 0050 [R], 005E [WnR,N], 005F [WnR,N]
-    // Older Mi Band 8 (BLE V1): 0051 [N], 0052 [W], 0053 [W]
+    // Xiaomi BLE V2 (Redmi Watch 6): S=FE95, 0050 [R], 005E [WnR,N] (RX), 005F [WnR,N] (TX)
     static let serviceFE95 = CBUUID(string: "FE95")
     static let charV2Info = CBUUID(string: "0050")
     static let charV2Notify = CBUUID(string: "005E")
     static let charV2Write = CBUUID(string: "005F")
+    // Older BLE V1 compatibility
     static let charNotify = CBUUID(string: "0051")
     static let charWrite = CBUUID(string: "0052")
     static let charMassWrite = CBUUID(string: "0053")
@@ -45,27 +44,38 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
     @Published var connectedDeviceName: String?
     @Published var connectedDeviceID: UUID?
     @Published var discoveredGATT: [String] = []
-
-    var hasActiveConnection: Bool {
-        activePeripheral != nil || connectedDeviceName != nil
-    }
     @Published var uploadProgress: Double = 0
     @Published var isAuthenticated: Bool = false
     @Published var isBusy: Bool = false
     @Published var logs: [String] = []
 
+    var hasActiveConnection: Bool {
+        activePeripheral != nil || connectedDeviceName != nil
+    }
+
     private var centralManager: CBCentralManager!
     private var activePeripheral: CBPeripheral?
     private var notifyCharacteristic: CBCharacteristic?
     private var writeCharacteristic: CBCharacteristic?
-    private var altWriteCharacteristic: CBCharacteristic?
-    private var massWriteCharacteristic: CBCharacteristic?
     private var pendingServicesCount: Int = 0
 
+    // BLE V2 frame transport state
+    private var rxBuffer: [UInt8] = []
+    private var txSeq: UInt8 = 0
+    private var sentFrames: [UInt8: Data] = [:]
     private var sessionKeys: XiaomiSessionKeys?
-    private var responseContinuation: CheckedContinuation<Data, Error>?
+    private var sessionConfigured: Bool = false
     private var isUploadingCanceled: Bool = false
 
+    // Async waiters
+    private var sessionConfigContinuation: CheckedContinuation<Void, Error>?
+    private var commandContinuation: CheckedContinuation<PBMessage, Error>?
+    private var pendingUploadSeqs: [UInt8] = []
+    private var ackWaiter: CheckedContinuation<Void, Error>?
+    private var installResultContinuation: CheckedContinuation<UInt64, Error>?
+    private var currentInstallWatchFaceID: String?
+
+    private let uploadWindow = 4
     private let maxLogEntries = 300
     private let logFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -171,8 +181,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         stopScan()
         disconnect()
         discoveredGATT.removeAll()
-        isAuthenticated = false
-        sessionKeys = nil
+        resetSessionState()
         activePeripheral = device.peripheral
         activePeripheral?.delegate = self
         connectedDeviceID = device.id
@@ -184,7 +193,7 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
     func disconnect() {
         isUploadingCanceled = true
-        cancelPendingResponse(with: CancellationError())
+        cancelAllWaiters(with: CancellationError())
         if let peripheral = activePeripheral {
             log("사용자 요청으로 연결 해제")
             centralManager.cancelPeripheralConnection(peripheral)
@@ -192,92 +201,92 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         activePeripheral = nil
         notifyCharacteristic = nil
         writeCharacteristic = nil
-        altWriteCharacteristic = nil
-        massWriteCharacteristic = nil
         connectedDeviceID = nil
         connectedDeviceName = nil
-        isAuthenticated = false
-        sessionKeys = nil
+        resetSessionState()
         uploadProgress = 0
         if connectionState != .scanning {
             connectionState = .idle
         }
     }
 
-    // MARK: - Auth & WatchFace Upload
+    private func resetSessionState() {
+        rxBuffer.removeAll()
+        txSeq = 0
+        sentFrames.removeAll()
+        pendingUploadSeqs.removeAll()
+        sessionKeys = nil
+        sessionConfigured = false
+        isAuthenticated = false
+        currentInstallWatchFaceID = nil
+    }
+
+    // MARK: - BLE V2 Session & Auth
 
     func authenticate(authKeyHex: String) async throws {
         guard let peripheral = activePeripheral, peripheral.state == .connected else {
             throw NSError(domain: "BLE", code: -1, userInfo: [NSLocalizedDescriptionKey: "먼저 워치에 연결하세요."])
         }
-        guard let initialWriteChar = writeCharacteristic ?? altWriteCharacteristic else {
-            throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F/005E/0052)을 찾지 못했습니다. GATT 로그를 확인하세요."])
+        guard let txChar = writeCharacteristic else {
+            throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F)을 찾지 못했습니다. GATT 로그를 확인하세요."])
         }
         guard let authKey = XiaomiCrypto.parseHex(authKeyHex), authKey.count == 16 else {
             throw XiaomiCryptoError.invalidKeyLength
         }
 
         connectionState = .authenticating
-        log("인증 핸드셰이크 시작 (AuthKey 16B 확인, Write=\(initialWriteChar.uuid.uuidString))")
+        resetSessionState()
+        log("BLE V2 세션 시작 (TX=\(txChar.uuid.uuidString), RX=\(notifyCharacteristic?.uuid.uuidString ?? "없음"))")
 
+        // Step 0: SessionConfig (kind=2, seq=0)
+        let sessionFrame = MiFrame.encode(kind: MiFrame.kindSessionConfig, seq: 0, payload: MiFrame.startSessionPayload)
+        log("→ SessionConfig (\(sessionFrame.count)B)")
+        try await writeRawFrame(sessionFrame, to: txChar, on: peripheral)
+        try await waitForSessionConfig(timeoutSeconds: 6)
+
+        // Step 1: auth 1/2 — appVerify (type=1, subtype=26, unencrypted)
         let phoneNonce = XiaomiCrypto.randomBytes(count: 16)
-        let getNoncePacket = WearPacketBuilder.buildGetNonceRequest(phoneNonce: phoneNonce)
-        log("TX getNonce [\(initialWriteChar.uuid.uuidString)] (\(getNoncePacket.count)B): \(XiaomiCrypto.hexString(getNoncePacket))")
+        let nonceCmd = WearPacketBuilder.buildGetNonceRequest(phoneNonce: phoneNonce)
+        log("→ Auth 1/2 (getNonce, \(nonceCmd.count)B)")
+        try await sendCommand(nonceCmd, encrypted: false, on: peripheral, to: txChar)
 
-        var activeWriteChar = initialWriteChar
-        try await writeFramedPacket(getNoncePacket, to: activeWriteChar, on: peripheral)
-
-        let watchNonceResponse: Data
-        do {
-            watchNonceResponse = try await waitForResponse(timeoutSeconds: 6)
-        } catch {
-            if let altChar = altWriteCharacteristic, altChar.uuid != activeWriteChar.uuid {
-                log("\(activeWriteChar.uuid.uuidString) 응답 없음 — 대체 채널(\(altChar.uuid.uuidString))로 재시도")
-                activeWriteChar = altChar
-                log("TX getNonce [\(activeWriteChar.uuid.uuidString)] (\(getNoncePacket.count)B): \(XiaomiCrypto.hexString(getNoncePacket))")
-                try await writeFramedPacket(getNoncePacket, to: activeWriteChar, on: peripheral)
-                watchNonceResponse = try await waitForResponse(timeoutSeconds: 6)
-                writeCharacteristic = activeWriteChar
-            } else {
-                throw error
-            }
-        }
-        log("RX nonce 응답 (\(watchNonceResponse.count)B): \(XiaomiCrypto.hexString(watchNonceResponse))")
-
-        guard let watchNonce = ProtobufReader.findBytes(in: watchNonceResponse, expectedLength: 16) else {
+        let nonceReply = try await waitForCommand(timeoutSeconds: 8)
+        guard let deviceVerify = nonceReply.message(3)?.message(31),
+              let watchNonce = deviceVerify.blobs[1],
+              let watchHmac = deviceVerify.blobs[2] else {
             throw NSError(
                 domain: "Auth",
                 code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "응답에서 16바이트 watchNonce를 추출하지 못했습니다. RX 로그를 확인하세요."]
+                userInfo: [NSLocalizedDescriptionKey: "Auth 1/2 응답에서 watchNonce/HMAC을 찾지 못했습니다."]
             )
         }
+        log("← Auth 1/2 응답 수신 (watchNonce=\(watchNonce.count)B, hmac=\(watchHmac.count)B)")
 
-        let keys = XiaomiCrypto.deriveSessionKeys(
+        // Step 2: auth 2/2 — verify watch HMAC & send appConfirm (type=1, subtype=27)
+        let confirm = try WearPacketBuilder.buildAuthConfirmRequest(
             authKey: authKey,
             phoneNonce: phoneNonce,
-            watchNonce: watchNonce
+            watchNonce: watchNonce,
+            watchHmac: watchHmac,
+            deviceName: "RedmiFaceUploader"
         )
-        sessionKeys = keys
+        sessionKeys = confirm.keys
+        log("→ Auth 2/2 (appConfirm, \(confirm.command.count)B)")
+        try await sendCommand(confirm.command, encrypted: false, on: peripheral, to: txChar)
 
-        var noncePair = Data()
-        noncePair.append(phoneNonce)
-        noncePair.append(watchNonce)
-        let confirmHMAC = XiaomiCrypto.hmacSHA256(key: keys.encryptionKey, data: noncePair)
-        let confirmPacket = WearPacketBuilder.buildAuthConfirmRequest(hmac: confirmHMAC)
-        log("TX authConfirm [\(activeWriteChar.uuid.uuidString)] (\(confirmPacket.count)B): \(XiaomiCrypto.hexString(confirmPacket))")
-
-        try await writeFramedPacket(confirmPacket, to: activeWriteChar, on: peripheral)
-
-        if let confirmResponse = try? await waitForResponse(timeoutSeconds: 6) {
-            log("RX authConfirm 응답 (\(confirmResponse.count)B): \(XiaomiCrypto.hexString(confirmResponse))")
+        if let authReply = try? await waitForCommand(timeoutSeconds: 8) {
+            let status = authReply.varints[100] ?? 0
+            log("← Auth 2/2 응답 (type=\(authReply.varints[1] ?? 0), sub=\(authReply.varints[2] ?? 0), status=\(status))")
         } else {
-            log("RX authConfirm 응답 대기 시간 초과 (계속 진행 가능 여부 확인 필요)")
+            log("← Auth 2/2 응답 대기 시간 초과 (계속 시도)")
         }
 
         isAuthenticated = true
         connectionState = .authenticated
-        log("인증 단계 완료")
+        log("BLE V2 인증 완료!")
     }
+
+    // MARK: - WatchFace Upload (4/4 -> 22/0 -> Mass Slices -> 4/5)
 
     func uploadWatchFace(_ file: WatchFaceFile, authKeyHex: String) async {
         guard !isBusy else { return }
@@ -305,74 +314,121 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         defer { isBusy = false }
 
         do {
-            if !isAuthenticated {
+            if !isAuthenticated || sessionKeys == nil {
                 try await authenticate(authKeyHex: authKeyHex)
             }
-
-            guard let cmdChar = writeCharacteristic else {
-                throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "명령 쓰기 특성(0052)이 없습니다."])
+            guard let txChar = writeCharacteristic else {
+                throw NSError(domain: "BLE", code: -2, userInfo: [NSLocalizedDescriptionKey: "쓰기 특성(005F)이 없습니다."])
             }
-            let dataChar = massWriteCharacteristic ?? cmdChar
 
             connectionState = .uploading
-            log("워치페이스 준비 패킷 전송: \(targetFile.fileName) (\(targetFile.sizeBytes)B, MD5=\(targetFile.md5Hex), CRC32=\(targetFile.crc32Hex))")
+            let meta = WatchFaceBinaryParser.extractMetadata(from: targetFile)
+            currentInstallWatchFaceID = meta.id
+            log("워치페이스 준비: id=\(meta.id), ver=\(meta.version), size=\(targetFile.sizeBytes)B, md5=\(targetFile.md5Hex)")
 
-            let prepareWF = WearPacketBuilder.buildWatchFacePrepareRequest(
-                fileId: targetFile.md5Hex,
+            // Step 3: 4/4 WatchFace Prepare (encrypted)
+            let wfPrepare = WearPacketBuilder.buildWatchFacePrepareRequest(
+                watchFaceId: meta.id,
                 size: targetFile.sizeBytes,
-                md5: targetFile.md5Bytes
+                version: meta.version
             )
-            try await writeFramedPacket(prepareWF, to: cmdChar, on: peripheral)
-            if let wfResp = try? await waitForResponse(timeoutSeconds: 5) {
-                log("RX watchFacePrepare 응답: \(XiaomiCrypto.hexString(wfResp))")
-            }
+            log("→ WatchFace Prepare (4/4)")
+            try await sendCommand(wfPrepare, encrypted: true, on: peripheral, to: txChar)
 
+            let wfReply = try await waitForCommand(timeoutSeconds: 8)
+            var sizeHint: UInt64 = 0
+            if let faceReply = wfReply.message(6)?.message(9) {
+                let code = faceReply.varints[2] ?? 0
+                sizeHint = faceReply.varints[4] ?? 0
+                if code != 0 {
+                    throw NSError(domain: "WatchFace", code: Int(code), userInfo: [NSLocalizedDescriptionKey: "워치가 4/4 준비를 거부했습니다 (코드: \(code))"])
+                }
+            } else if let status = wfReply.varints[100], status != 0 {
+                throw NSError(domain: "WatchFace", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "4/4 오류 (상태: \(status))"])
+            }
+            log("← 4/4 준비 승인 (hint=\(sizeHint))")
+
+            // Step 4: 22/0 Mass Prepare (encrypted)
             let massPrepare = WearPacketBuilder.buildMassPrepareRequest(
                 dataType: 16,
-                dataId: targetFile.md5Bytes,
-                totalSize: targetFile.sizeBytes,
-                crc32: targetFile.crc32
+                md5: targetFile.md5Bytes,
+                totalSize: targetFile.sizeBytes
             )
-            try await writeFramedPacket(massPrepare, to: cmdChar, on: peripheral)
-            if let massResp = try? await waitForResponse(timeoutSeconds: 5) {
-                log("RX massPrepare 응답: \(XiaomiCrypto.hexString(massResp))")
+            log("→ Mass Prepare (22/0)")
+            try await sendCommand(massPrepare, encrypted: true, on: peripheral, to: txChar)
+
+            let massReply = try await waitForCommand(timeoutSeconds: 8)
+            guard let ack = massReply.message(24)?.message(2) else {
+                throw NSError(domain: "Mass", code: -1, userInfo: [NSLocalizedDescriptionKey: "22/0 응답 형식이 예상과 다릅니다."])
             }
+            let massStatus = ack.varints[2] ?? 0
+            guard massStatus == 0 else {
+                throw NSError(domain: "Mass", code: Int(massStatus), userInfo: [NSLocalizedDescriptionKey: "워치가 22/0 대용량 전송을 거부했습니다 (코드: \(massStatus))"])
+            }
+            let limitCandidate = [ack.varints[5] ?? 0, sizeHint, 4096].first(where: { $0 != 0 }) ?? 4096
+            let clampedLimit = max(32, min(Int(limitCandidate), 4096))
+            let sliceSize = clampedLimit - 6
+            log("← 22/0 승인 (MTU limit=\(limitCandidate), slice=\(sliceSize)B)")
 
-            // Chunk payload respecting peripheral MTU
-            let writeType: CBCharacteristicWriteType = dataChar.properties.contains(.writeWithoutResponse)
-                ? .withoutResponse
-                : .withResponse
-            let maxWrite = max(20, peripheral.maximumWriteValueLength(for: writeType))
-            let chunkPayloadSize = max(16, min(240, maxWrite - 24))
-            let totalSegments = UInt32((targetFile.sizeBytes + chunkPayloadSize - 1) / chunkPayloadSize)
+            // Step 5: Build Mass Envelope & send slices with sliding window ACK
+            let envelope = WearPacketBuilder.buildMassEnvelope(fileData: targetFile.data, md5: targetFile.md5Bytes)
+            let totalSlices = (envelope.count + sliceSize - 1) / sliceSize
+            log("데이터 전송 시작: 총 \(totalSlices) 슬라이스 (\(envelope.count)B)")
 
-            log("데이터 전송 시작: 총 \(totalSegments) 세그먼트 (MTU 쓰기 한도: \(maxWrite)B, 청크: \(chunkPayloadSize)B)")
+            pendingUploadSeqs.removeAll()
+            var nextSliceIndex = 0
+            var confirmedSlices = 0
 
-            for segIndex in 0..<Int(totalSegments) {
+            while confirmedSlices < totalSlices {
                 if isUploadingCanceled || Task.isCancelled {
                     log("전송이 취소되었습니다.")
-                    connectionState = .connected
+                    connectionState = .authenticated
                     return
                 }
-                let start = segIndex * chunkPayloadSize
-                let end = min(start + chunkPayloadSize, targetFile.sizeBytes)
-                let slice = targetFile.data.subdata(in: start..<end)
 
-                let packet = WearPacketBuilder.buildMassDataChunk(
-                    segmentIndex: UInt32(segIndex),
-                    totalSegments: totalSegments,
-                    payload: slice
-                )
-                try await writeFramedPacket(packet, to: dataChar, on: peripheral)
-
-                uploadProgress = Double(segIndex + 1) / Double(totalSegments)
-                if segIndex % 25 == 0 || segIndex + 1 == Int(totalSegments) {
-                    log("전송 진행: \(segIndex + 1)/\(totalSegments) (\(Int(uploadProgress * 100))%)")
+                // Fill window up to `uploadWindow`
+                while nextSliceIndex < totalSlices && pendingUploadSeqs.count < uploadWindow {
+                    let start = nextSliceIndex * sliceSize
+                    let end = min(start + sliceSize, envelope.count)
+                    let chunk = envelope.subdata(in: start..<end)
+                    let payload = WearPacketBuilder.buildMassSlicePayload(
+                        totalSlices: UInt16(totalSlices),
+                        sliceIndex1Based: UInt16(nextSliceIndex + 1),
+                        chunk: chunk
+                    )
+                    let frameSeq = txSeq
+                    let frame = MiFrame.encode(kind: MiFrame.kindData, seq: frameSeq, payload: payload)
+                    sentFrames[frameSeq] = frame
+                    pendingUploadSeqs.append(frameSeq)
+                    txSeq &+= 1
+                    nextSliceIndex += 1
+                    try await writeRawFrame(frame, to: txChar, on: peripheral)
                 }
-                try await Task.sleep(nanoseconds: 12_000_000) // 12ms pacing
+
+                if !pendingUploadSeqs.isEmpty {
+                    let beforeCount = pendingUploadSeqs.count
+                    try await waitForAckProgress(timeoutSeconds: 8)
+                    let acked = max(0, beforeCount - pendingUploadSeqs.count)
+                    confirmedSlices += acked
+                    uploadProgress = min(1.0, Double(confirmedSlices) / Double(totalSlices))
+                    if confirmedSlices == totalSlices || confirmedSlices % 20 == 0 {
+                        log("전송 진행: \(confirmedSlices)/\(totalSlices) (\(Int(uploadProgress * 100))%)")
+                    }
+                }
             }
 
-            log("워치페이스 데이터 전송 완료! 워치의 설치 응답을 확인하세요.")
+            // Step 6: Wait for 4/5 install result
+            log("모든 슬라이스 전송 완료 — 워치 설치 확인(4/5) 대기 중...")
+            if let installCode = try? await waitForInstallResult(timeoutSeconds: 15) {
+                if installCode == 2 || installCode == 3 {
+                    log("워치페이스 설치 완료! (코드: \(installCode))")
+                } else {
+                    log("워치 설치 결과 코드: \(installCode)")
+                }
+            } else {
+                log("설치 확인 응답 대기 종료 — 워치 화면을 확인해 주세요.")
+            }
+
             connectionState = .authenticated
         } catch {
             log("오류: \(error.localizedDescription)")
@@ -380,10 +436,33 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Frame TX Helpers
 
-    private func writeFramedPacket(
-        _ packet: Data,
+    private func sendCommand(
+        _ protobuf: Data,
+        encrypted: Bool,
+        on peripheral: CBPeripheral,
+        to characteristic: CBCharacteristic
+    ) async throws {
+        var body = protobuf
+        if encrypted {
+            guard let keys = sessionKeys else {
+                throw NSError(domain: "Auth", code: -5, userInfo: [NSLocalizedDescriptionKey: "세션 키가 없습니다."])
+            }
+            body = try XiaomiCrypto.aes128CTR(key: keys.encryptionKey, input: protobuf)
+        }
+        var payload = Data([0x01, encrypted ? 0x02 : 0x01])
+        payload.append(body)
+
+        let seq = txSeq
+        let frame = MiFrame.encode(kind: MiFrame.kindData, seq: seq, payload: payload)
+        sentFrames[seq] = frame
+        txSeq &+= 1
+        try await writeRawFrame(frame, to: characteristic, on: peripheral)
+    }
+
+    private func writeRawFrame(
+        _ frame: Data,
         to characteristic: CBCharacteristic,
         on peripheral: CBPeripheral
     ) async throws {
@@ -393,48 +472,104 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
         let maxLen = max(20, peripheral.maximumWriteValueLength(for: writeType))
 
         var offset = 0
-        while offset < packet.count {
-            let end = min(offset + maxLen, packet.count)
-            let chunk = packet.subdata(in: offset..<end)
+        while offset < frame.count {
+            let end = min(offset + maxLen, frame.count)
+            let chunk = frame.subdata(in: offset..<end)
             peripheral.writeValue(chunk, for: characteristic, type: writeType)
             offset = end
-            if offset < packet.count {
-                try await Task.sleep(nanoseconds: 8_000_000)
+            if offset < frame.count {
+                try await Task.sleep(nanoseconds: 6_000_000)
             }
         }
     }
 
-    private func waitForResponse(timeoutSeconds: Double) async throws -> Data {
-        cancelPendingResponse(with: CancellationError())
-        return try await withCheckedThrowingContinuation { continuation in
-            self.responseContinuation = continuation
+    // MARK: - Async Waiters
+
+    private func waitForSessionConfig(timeoutSeconds: Double) async throws {
+        if sessionConfigured { return }
+        sessionConfigContinuation?.resume(throwing: CancellationError())
+        sessionConfigContinuation = nil
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.sessionConfigContinuation = continuation
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard let self, self.responseContinuation != nil else { return }
-                self.cancelPendingResponse(
-                    with: NSError(
-                        domain: "BLE",
-                        code: -408,
-                        userInfo: [NSLocalizedDescriptionKey: "워치 응답 시간 초과 (\(Int(timeoutSeconds))초)"]
-                    )
-                )
+                guard let self, let cont = self.sessionConfigContinuation else { return }
+                self.sessionConfigContinuation = nil
+                cont.resume(throwing: NSError(
+                    domain: "BLE",
+                    code: -408,
+                    userInfo: [NSLocalizedDescriptionKey: "SessionConfig 응답 시간 초과 (\(Int(timeoutSeconds))초)"]
+                ))
             }
         }
     }
 
-    private func resolvePendingResponse(with data: Data) {
-        if let continuation = responseContinuation {
-            responseContinuation = nil
-            continuation.resume(returning: data)
+    private func waitForCommand(timeoutSeconds: Double) async throws -> PBMessage {
+        commandContinuation?.resume(throwing: CancellationError())
+        commandContinuation = nil
+
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PBMessage, Error>) in
+            self.commandContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard let self, let cont = self.commandContinuation else { return }
+                self.commandContinuation = nil
+                cont.resume(throwing: NSError(
+                    domain: "BLE",
+                    code: -408,
+                    userInfo: [NSLocalizedDescriptionKey: "워치 응답 시간 초과 (\(Int(timeoutSeconds))초)"]
+                ))
+            }
         }
     }
 
-    private func cancelPendingResponse(with error: Error) {
-        if let continuation = responseContinuation {
-            responseContinuation = nil
-            continuation.resume(throwing: error)
+    private func waitForAckProgress(timeoutSeconds: Double) async throws {
+        ackWaiter?.resume(throwing: CancellationError())
+        ackWaiter = nil
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.ackWaiter = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard let self, let cont = self.ackWaiter else { return }
+                self.ackWaiter = nil
+                cont.resume(throwing: NSError(
+                    domain: "BLE",
+                    code: -408,
+                    userInfo: [NSLocalizedDescriptionKey: "데이터 ACK 응답 시간 초과"]
+                ))
+            }
         }
     }
+
+    private func waitForInstallResult(timeoutSeconds: Double) async throws -> UInt64 {
+        installResultContinuation?.resume(throwing: CancellationError())
+        installResultContinuation = nil
+
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt64, Error>) in
+            self.installResultContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard let self, let cont = self.installResultContinuation else { return }
+                self.installResultContinuation = nil
+                cont.resume(throwing: NSError(
+                    domain: "BLE",
+                    code: -408,
+                    userInfo: [NSLocalizedDescriptionKey: "설치 확인 응답 시간 초과"]
+                ))
+            }
+        }
+    }
+
+    private func cancelAllWaiters(with error: Error) {
+        if let c = sessionConfigContinuation { sessionConfigContinuation = nil; c.resume(throwing: error) }
+        if let c = commandContinuation { commandContinuation = nil; c.resume(throwing: error) }
+        if let c = ackWaiter { ackWaiter = nil; c.resume(throwing: error) }
+        if let c = installResultContinuation { installResultContinuation = nil; c.resume(throwing: error) }
+    }
+
+    // MARK: - Device List Helpers
 
     private func upsertDevice(
         peripheral: CBPeripheral,
@@ -476,20 +611,13 @@ extension XiaomiBLEManager: CBCentralManagerDelegate {
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         Task { @MainActor in
             switch central.state {
-            case .poweredOn:
-                bluetoothStateText = "켜짐"
-            case .poweredOff:
-                bluetoothStateText = "꺼짐"
-            case .unauthorized:
-                bluetoothStateText = "권한 거부됨"
-            case .unsupported:
-                bluetoothStateText = "BLE 미지원"
-            case .resetting:
-                bluetoothStateText = "재설정 중"
-            case .unknown:
-                bluetoothStateText = "알 수 없음"
-            @unknown default:
-                bluetoothStateText = "기타"
+            case .poweredOn: bluetoothStateText = "켜짐"
+            case .poweredOff: bluetoothStateText = "꺼짐"
+            case .unauthorized: bluetoothStateText = "권한 거부됨"
+            case .unsupported: bluetoothStateText = "BLE 미지원"
+            case .resetting: bluetoothStateText = "재설정 중"
+            case .unknown: bluetoothStateText = "알 수 없음"
+            @unknown default: bluetoothStateText = "기타"
             }
             log("블루투스 상태: \(bluetoothStateText)")
         }
@@ -549,12 +677,11 @@ extension XiaomiBLEManager: CBCentralManagerDelegate {
         error: Error?
     ) {
         Task { @MainActor in
-            isAuthenticated = false
-            sessionKeys = nil
             connectedDeviceID = nil
             connectedDeviceName = nil
+            resetSessionState()
             connectionState = .idle
-            cancelPendingResponse(
+            cancelAllWaiters(
                 with: error ?? NSError(domain: "BLE", code: -1, userInfo: [NSLocalizedDescriptionKey: "연결이 끊어졌습니다."])
             )
             log("연결 해제: \(error?.localizedDescription ?? "정상 종료")")
@@ -600,36 +727,18 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
 
                     if ch.uuid == Self.charV2Info {
                         peripheral.readValue(for: ch)
-                        log("FE95 정보 특성 읽기 요청: \(ch.uuid.uuidString)")
                     } else if ch.uuid == Self.charV2Notify {
                         notifyCharacteristic = ch
-                        altWriteCharacteristic = ch
-                        if writeCharacteristic == nil {
-                            writeCharacteristic = ch
-                        }
                         peripheral.setNotifyValue(true, for: ch)
-                        log("FE95 V2 알림/대체쓰기 등록: \(ch.uuid.uuidString)")
+                        log("FE95 V2 RX 구독: \(ch.uuid.uuidString)")
                     } else if ch.uuid == Self.charV2Write {
                         writeCharacteristic = ch
-                        massWriteCharacteristic = ch
-                        peripheral.setNotifyValue(true, for: ch)
-                        log("FE95 V2 쓰기/대용량/알림 등록: \(ch.uuid.uuidString)")
-                    } else if ch.uuid == Self.charNotify {
+                        log("FE95 V2 TX 등록: \(ch.uuid.uuidString)")
+                    } else if ch.uuid == Self.charNotify && notifyCharacteristic == nil {
                         notifyCharacteristic = ch
                         peripheral.setNotifyValue(true, for: ch)
-                        log("알림(Notify) 구독: \(ch.uuid.uuidString)")
-                    } else if ch.uuid == Self.charWrite {
+                    } else if ch.uuid == Self.charWrite && writeCharacteristic == nil {
                         writeCharacteristic = ch
-                        log("명령 쓰기 특성 등록: \(ch.uuid.uuidString)")
-                    } else if ch.uuid == Self.charMassWrite {
-                        massWriteCharacteristic = ch
-                        log("대용량 쓰기 특성 등록: \(ch.uuid.uuidString)")
-                    } else if service.uuid == Self.serviceFE95 &&
-                                (ch.properties.contains(.notify) || ch.properties.contains(.indicate)) &&
-                                notifyCharacteristic == nil {
-                        notifyCharacteristic = ch
-                        peripheral.setNotifyValue(true, for: ch)
-                        log("FE95 대체 알림 구독: \(ch.uuid.uuidString)")
                     }
                 }
             }
@@ -639,7 +748,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
                 connectionState = .connected
                 let nState = notifyCharacteristic?.uuid.uuidString ?? "없음"
                 let wState = writeCharacteristic?.uuid.uuidString ?? "없음"
-                log("GATT 탐색 완료 (Notify: \(nState), Write: \(wState))")
+                log("GATT 탐색 완료 (RX: \(nState), TX: \(wState))")
             }
         }
     }
@@ -669,8 +778,106 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
                 return
             }
             guard let data = characteristic.value, !data.isEmpty else { return }
-            log("RX [\(characteristic.uuid.uuidString.prefix(8))] (\(data.count)B): \(XiaomiCrypto.hexString(data))")
-            resolvePendingResponse(with: data)
+
+            // 0050 is device info metadata — log only, do not feed into MiFrame buffer
+            if characteristic.uuid == Self.charV2Info {
+                log("RX [0050] (\(data.count)B): \(XiaomiCrypto.hexString(data))")
+                return
+            }
+
+            rxBuffer.append(contentsOf: data)
+            let packets = MiFrame.drain(&rxBuffer)
+            if packets.isEmpty && data.count <= 32 {
+                log("RX raw [\(characteristic.uuid.uuidString)] (\(data.count)B): \(XiaomiCrypto.hexString(data))")
+            }
+
+            for packet in packets {
+                handleFrame(packet, on: peripheral)
+            }
+        }
+    }
+
+    private func handleFrame(_ packet: MiFrame.Packet, on peripheral: CBPeripheral) {
+        switch packet.kind {
+        case MiFrame.kindSessionConfig:
+            sessionConfigured = true
+            log("← SessionConfig ACK")
+            if let cont = sessionConfigContinuation {
+                sessionConfigContinuation = nil
+                cont.resume()
+            }
+
+        case MiFrame.kindAck:
+            if let idx = pendingUploadSeqs.firstIndex(of: packet.seq) {
+                pendingUploadSeqs.removeFirst(idx + 1)
+                if let cont = ackWaiter {
+                    ackWaiter = nil
+                    cont.resume()
+                }
+            }
+
+        case MiFrame.kindNack:
+            let resend = MiFrame.resendSeqs(next: txSeq, nack: packet.seq)
+            log("← NACK seq=\(packet.seq), 재전송 \(resend.count)건")
+            if let txChar = writeCharacteristic {
+                for s in resend {
+                    if let frame = sentFrames[s] {
+                        peripheral.writeValue(frame, for: txChar, type: txChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse)
+                    }
+                }
+            }
+
+        case MiFrame.kindData:
+            // Immediately ACK incoming data frame
+            if let txChar = writeCharacteristic {
+                let ack = MiFrame.encode(kind: MiFrame.kindAck, seq: packet.seq, payload: Data())
+                let wType: CBCharacteristicWriteType = txChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+                peripheral.writeValue(ack, for: txChar, type: wType)
+            }
+
+            guard packet.payload.count >= 2 else { return }
+            let channel = packet.payload[0] & 0x0F
+            let opcode = packet.payload[1]
+            var body = Data(packet.payload.dropFirst(2))
+
+            if opcode == 2, let keys = sessionKeys {
+                if let decrypted = try? XiaomiCrypto.aes128CTR(key: keys.decryptionKey, input: body) {
+                    body = decrypted
+                } else {
+                    log("RX 복호화 실패 (ch=\(channel), seq=\(packet.seq))")
+                    return
+                }
+            }
+
+            guard let msg = PBMessage(body) else {
+                log("RX 비-Protobuf 패킷 (ch=\(channel), op=\(opcode), \(body.count)B)")
+                return
+            }
+
+            let msgType = msg.varints[1] ?? 0
+            let msgSub = msg.varints[2] ?? 0
+            log("← CMD \(msgType)/\(msgSub) (ch=\(channel), op=\(opcode), \(body.count)B)")
+
+            // Check for watchface install result (4/5)
+            if msgType == 4 && msgSub == 5,
+               let result = msg.message(6)?.message(7),
+               let code = result.varints[2] {
+                if currentInstallWatchFaceID == nil || result.blobs[1] == Data((currentInstallWatchFaceID ?? "").utf8) {
+                    if let cont = installResultContinuation {
+                        installResultContinuation = nil
+                        cont.resume(returning: code)
+                        return
+                    }
+                }
+            }
+
+            if let cont = commandContinuation {
+                commandContinuation = nil
+                cont.resume(returning: msg)
+            }
+
+        default:
+            break
         }
     }
 
@@ -681,7 +888,7 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
     ) {
         Task { @MainActor in
             if let error {
-                log("TX 오류 (\(characteristic.uuid.uuidString.prefix(8))): \(error.localizedDescription)")
+                log("TX 오류 (\(characteristic.uuid.uuidString)): \(error.localizedDescription)")
             }
         }
     }
