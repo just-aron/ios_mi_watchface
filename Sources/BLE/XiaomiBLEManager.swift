@@ -337,16 +337,17 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
 
             let wfReply = try await waitForCommand(timeoutSeconds: 8)
             var sizeHint: UInt64 = 0
-            if let faceReply = wfReply.message(6)?.message(9) {
-                let code = faceReply.varints[2] ?? 0
-                sizeHint = faceReply.varints[4] ?? 0
-                if code != 0 {
-                    throw NSError(domain: "WatchFace", code: Int(code), userInfo: [NSLocalizedDescriptionKey: "워치가 4/4 준비를 거부했습니다 (코드: \(code))"])
-                }
+            let faceMsg = wfReply.message(6)
+            let faceReply = faceMsg?.message(9)
+            sizeHint = faceReply?.varints[4] ?? 0
+            let wfCode = faceReply?.varints[2] ?? faceMsg?.varints[5]
+            if let wfCode, wfCode != 0 {
+                let reason = Self.describePrepareCode(wfCode)
+                throw NSError(domain: "WatchFace", code: Int(wfCode), userInfo: [NSLocalizedDescriptionKey: "워치가 4/4 준비를 거부했습니다 (코드: \(wfCode) — \(reason))"])
             } else if let status = wfReply.varints[100], status != 0 {
                 throw NSError(domain: "WatchFace", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "4/4 오류 (상태: \(status))"])
             }
-            log("← 4/4 준비 승인 (hint=\(sizeHint))")
+            log("← 4/4 준비 승인 (code=\(wfCode ?? 0), hint=\(sizeHint))")
 
             // Step 4: 22/0 Mass Prepare (encrypted)
             let massPrepare = WearPacketBuilder.buildMassPrepareRequest(
@@ -362,10 +363,15 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
                 throw NSError(domain: "Mass", code: -1, userInfo: [NSLocalizedDescriptionKey: "22/0 응답 형식이 예상과 다릅니다."])
             }
             let massStatus = ack.varints[2] ?? 0
+            let massComp = ack.varints[3] ?? 0
+            let massResume = ack.varints[4] ?? 0
+            let massMaxLen = ack.varints[5] ?? 0
+            log("← 22/0 응답 필드: status=\(massStatus), comp=\(massComp), resume=\(massResume), maxLen=\(massMaxLen)")
             guard massStatus == 0 else {
-                throw NSError(domain: "Mass", code: Int(massStatus), userInfo: [NSLocalizedDescriptionKey: "워치가 22/0 대용량 전송을 거부했습니다 (코드: \(massStatus))"])
+                let reason = Self.describePrepareCode(massStatus)
+                throw NSError(domain: "Mass", code: Int(massStatus), userInfo: [NSLocalizedDescriptionKey: "워치가 22/0 대용량 전송을 거부했습니다 (코드: \(massStatus) — \(reason))"])
             }
-            let candidates: [UInt64] = [ack.varints[5] ?? 0, sizeHint, 4096]
+            let candidates: [UInt64] = [massMaxLen, sizeHint, 4096]
             let limitCandidate: UInt64 = candidates.first(where: { $0 != 0 }) ?? 4096
             let clampedLimit = max(32, min(Int(limitCandidate), 4096))
             let sliceSize = clampedLimit - 6
@@ -592,6 +598,17 @@ final class XiaomiBLEManager: NSObject, ObservableObject {
             )
             discoveredDevices.append(device)
             discoveredDevices.sort { $0.rssi > $1.rssi }
+        }
+    }
+
+    private static func describePrepareCode(_ code: UInt64) -> String {
+        switch code {
+        case 0: return "승인"
+        case 1: return "워치 바쁨/준비 안됨 (또는 이전 전송 잔여 상태)"
+        case 2: return "저장 공간/슬롯 부족 또는 이미 존재"
+        case 3: return "지원 불가/중복 파일"
+        case 4: return "배터리 부족"
+        default: return "알 수 없는 상태"
         }
     }
 
@@ -857,7 +874,11 @@ extension XiaomiBLEManager: CBPeripheralDelegate {
 
             let msgType = msg.varints[1] ?? 0
             let msgSub = msg.varints[2] ?? 0
-            log("← CMD \(msgType)/\(msgSub) (ch=\(channel), op=\(opcode), \(body.count)B)")
+            if (msgType == 4 && (msgSub == 4 || msgSub == 5)) || (msgType == 22 && msgSub == 0) {
+                log("← CMD \(msgType)/\(msgSub) (ch=\(channel), op=\(opcode), \(body.count)B) hex=\(XiaomiCrypto.hexString(body))")
+            } else {
+                log("← CMD \(msgType)/\(msgSub) (ch=\(channel), op=\(opcode), \(body.count)B)")
+            }
 
             // Check for watchface install result (4/5)
             if msgType == 4 && msgSub == 5,

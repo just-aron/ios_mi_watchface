@@ -178,16 +178,14 @@ enum WatchFaceBinaryParser {
     static func extractMetadata(from file: WatchFaceFile) -> (id: String, version: UInt64) {
         let bytes = [UInt8](file.data)
 
-        // Version (bytes 4..<8 little-endian uint32 in Xiaomi watchface header)
-        var version: UInt64 = 1
+        // Version (bytes 4..<8 little-endian uint32 in Xiaomi watchface header, including 0)
+        var version: UInt64 = 0
         if bytes.count >= 8 {
             let v = UInt32(bytes[4])
                 | (UInt32(bytes[5]) << 8)
                 | (UInt32(bytes[6]) << 16)
                 | (UInt32(bytes[7]) << 24)
-            if v > 0 {
-                version = UInt64(v)
-            }
+            version = UInt64(v)
         }
 
         // Watchface ID: try ASCII digits at offset 40..<64 first
