@@ -1,0 +1,120 @@
+import Foundation
+
+@MainActor
+final class WatchFaceLibrary: ObservableObject {
+    @Published var items: [WatchFaceFile] = []
+    @Published var selectedFile: WatchFaceFile?
+
+    private let allowedExtensions: Set<String> = ["bin", "face", "rpk", "zip"]
+
+    var libraryDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("WatchFaces", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    init() {
+        reload()
+    }
+
+    func reload() {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: libraryDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            items = []
+            return
+        }
+
+        let loaded = urls
+            .filter { allowedExtensions.contains($0.pathExtension.lowercased()) || $0.pathExtension.isEmpty }
+            .compactMap { try? WatchFaceFile.load(from: $0) }
+            .sorted { $0.addedAt > $1.addedAt }
+
+        items = loaded
+
+        if let current = selectedFile,
+           let matched = loaded.first(where: { $0.md5Hex == current.md5Hex && $0.fileName == current.fileName }) {
+            selectedFile = matched
+        } else if selectedFile == nil {
+            selectedFile = loaded.first
+        }
+    }
+
+    @discardableResult
+    func saveDownloadedData(_ data: Data, suggestedFileName: String) throws -> WatchFaceFile {
+        guard !data.isEmpty else {
+            throw NSError(
+                domain: "WatchFaceLibrary",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "다운로드된 파일이 비어 있습니다."]
+            )
+        }
+
+        let sanitized = sanitizeFileName(suggestedFileName)
+        let targetURL = uniqueDestinationURL(for: sanitized)
+        try data.write(to: targetURL, options: [.atomic])
+        let file = try WatchFaceFile.load(from: targetURL)
+        reload()
+        selectedFile = file
+        return file
+    }
+
+    @discardableResult
+    func importFile(from sourceURL: URL) throws -> WatchFaceFile {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let data = try Data(contentsOf: sourceURL)
+        return try saveDownloadedData(data, suggestedFileName: sourceURL.lastPathComponent)
+    }
+
+    func delete(_ file: WatchFaceFile) {
+        if let url = file.fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if selectedFile == file {
+            selectedFile = nil
+        }
+        reload()
+    }
+
+    private func sanitizeFileName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = trimmed.isEmpty ? "watchface_\(Int(Date().timeIntervalSince1970)).bin" : trimmed
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = fallback.components(separatedBy: invalid).joined(separator: "_")
+        if cleaned.contains(".") {
+            return cleaned
+        }
+        return cleaned + ".bin"
+    }
+
+    private func uniqueDestinationURL(for fileName: String) -> URL {
+        let fm = FileManager.default
+        let candidate = libraryDirectory.appendingPathComponent(fileName)
+        if !fm.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        let base = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        var index = 1
+        while true {
+            let nextName = ext.isEmpty ? "\(base)_\(index)" : "\(base)_\(index).\(ext)"
+            let nextURL = libraryDirectory.appendingPathComponent(nextName)
+            if !fm.fileExists(atPath: nextURL.path) {
+                return nextURL
+            }
+            index += 1
+        }
+    }
+}
